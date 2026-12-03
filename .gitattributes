@@ -4,3 +4,4 @@
 # 二进制文件，禁止换行符转换
 *.png binary
 *.exe binary
+*.zip binary

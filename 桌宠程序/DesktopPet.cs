@@ -2,8 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,6 +16,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32.SafeHandles;
 using WinForms = System.Windows.Forms;
 using Drawing = System.Drawing;
 
@@ -41,7 +45,19 @@ namespace DesktopPet
 
         /// <summary>各动作每帧播放时长（毫秒），与素材 GIF 预览一致。</summary>
         public const int IdleFrameIntervalMs = 160;
+        public const int BlinkFrameIntervalMs = 100;
         public const int WaveFrameIntervalMs = 120;
+        public const int TalkFrameIntervalMs = 130;
+        public const int JumpFrameIntervalMs = 110;
+        public const int TurnFrameIntervalMs = 120;
+        public const int SleepFrameIntervalMs = 240;
+
+        /// <summary>待机时，两次眨眼之间相隔的时间在这个范围内随机（毫秒）。</summary>
+        public const int BlinkMinIntervalMs = 3000;
+        public const int BlinkMaxIntervalMs = 5000;
+
+        /// <summary>启动后分批加载其余动作时，每加载一帧停顿的时间（毫秒），让动画不被卡住。</summary>
+        public const int LoadSliceIntervalMs = 20;
     }
 
     /// <summary>应用内统一时钟（毫秒）。</summary>
@@ -50,6 +66,77 @@ namespace DesktopPet
         private static readonly Stopwatch Stopwatch = Stopwatch.StartNew();
 
         public static long NowMs { get { return Stopwatch.ElapsedMilliseconds; } }
+    }
+
+    /// <summary>
+    /// 运行记录（诊断用）：只有设置了环境变量 DESKTOPPET_TRACE（值为一个文件路径）时才写日志，
+    /// 平时运行完全不产生任何文件。用来核对动作切换的帧顺序和时间。
+    /// </summary>
+    internal static class PetTrace
+    {
+        private static readonly string FilePath = Environment.GetEnvironmentVariable("DESKTOPPET_TRACE");
+
+        public static void Log(string message)
+        {
+            if (string.IsNullOrEmpty(FilePath))
+                return;
+            try
+            {
+                File.AppendAllText(FilePath, PetClock.NowMs + "\t" + message + Environment.NewLine);
+            }
+            catch
+            {
+                // 诊断日志写不进去就算了，不影响桌宠运行
+            }
+        }
+    }
+
+    /// <summary>动作的行为类型。</summary>
+    internal enum ActionBehavior
+    {
+        /// <summary>待机：一直循环。</summary>
+        Idle,
+        /// <summary>眨眼：只在待机时插入播放一次，播完接着待机。</summary>
+        Blink,
+        /// <summary>挥手 / 说话 / 开心跳跃 / 转圈：播一遍，播完回到待机。</summary>
+        OneShot,
+        /// <summary>坐着睡觉：一直循环，左键点击后醒来回到待机。</summary>
+        SleepLoop
+    }
+
+    /// <summary>一组动作的定义。</summary>
+    internal sealed class ActionDef
+    {
+        public readonly string Key;
+        /// <summary>素材文件夹名（在「透明PNG动作帧」下）。</summary>
+        public readonly string FolderName;
+        /// <summary>右键菜单里显示的名字；为 null 表示不出现在菜单里。</summary>
+        public readonly string DisplayName;
+        public readonly int FrameIntervalMs;
+        public readonly ActionBehavior Behavior;
+
+        public ActionDef(string key, string folderName, string displayName, int frameIntervalMs, ActionBehavior behavior)
+        {
+            Key = key;
+            FolderName = folderName;
+            DisplayName = displayName;
+            FrameIntervalMs = frameIntervalMs;
+            Behavior = behavior;
+        }
+    }
+
+    /// <summary>全部七组动作。数组顺序就是加载顺序：待机和眨眼启动时就要用，排在最前。</summary>
+    internal static class PetActions
+    {
+        public static readonly ActionDef Idle = new ActionDef("idle", "待机", null, PetSettings.IdleFrameIntervalMs, ActionBehavior.Idle);
+        public static readonly ActionDef Blink = new ActionDef("blink", "眨眼", null, PetSettings.BlinkFrameIntervalMs, ActionBehavior.Blink);
+        public static readonly ActionDef Wave = new ActionDef("wave", "挥手", null, PetSettings.WaveFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Talk = new ActionDef("talk", "说话", "说话", PetSettings.TalkFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Jump = new ActionDef("jump", "开心跳跃", "开心跳跃", PetSettings.JumpFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Turn = new ActionDef("turn", "转圈", "转圈", PetSettings.TurnFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Sleep = new ActionDef("sleep", "坐着睡觉", "坐着睡觉", PetSettings.SleepFrameIntervalMs, ActionBehavior.SleepLoop);
+
+        public static readonly ActionDef[] All = { Idle, Blink, Wave, Talk, Jump, Turn, Sleep };
     }
 
     /// <summary>单张动作帧：缩放后的位图 + 用于逐像素点击判定的透明度遮罩。</summary>
@@ -85,68 +172,164 @@ namespace DesktopPet
         }
     }
 
-    /// <summary>一组动作：帧列表 + 帧间隔 + 是否循环。</summary>
+    /// <summary>一组已加载的动作：定义 + 按文件名顺序排列的帧。</summary>
     internal sealed class ActionClip
     {
-        public readonly string Key;
-        public readonly int FrameIntervalMs;
-        public readonly bool Loop;
+        public readonly ActionDef Def;
         public readonly List<PetFrame> Frames;
 
-        public ActionClip(string key, int frameIntervalMs, bool loop, List<PetFrame> frames)
+        public ActionClip(ActionDef def, List<PetFrame> frames)
         {
-            Key = key;
-            FrameIntervalMs = frameIntervalMs;
-            Loop = loop;
+            Def = def;
             Frames = frames;
         }
     }
 
-    /// <summary>素材加载：PNG 解码、噪点清理、缩放缓存。</summary>
-    internal static class PetAssetLoader
+    /// <summary>素材加载：PNG 解码、相同图片复用、噪点清理、缩放缓存。</summary>
+    internal sealed class PetAssetLoader
     {
-        /// <summary>按文件名顺序加载一个文件夹内的全部 PNG 作为一组动作。</summary>
-        public static ActionClip LoadClip(string folderPath, int frameIntervalMs, bool loop)
-        {
-            if (!Directory.Exists(folderPath))
-                throw new DirectoryNotFoundException("找不到动作素材文件夹：\n" + folderPath);
+        // 素材里很多帧是同一张图（比如各动作的首尾都是同一个站立姿势），
+        // 相同的图片只解码、缩放一次，内存大约减半。
+        // 键：散图用「file:文件内容的哈希」，素材包用「zip:包内文件名」。
+        private readonly Dictionary<string, PetFrame> _frameCache = new Dictionary<string, PetFrame>();
 
-            List<string> files = Directory.GetFiles(folderPath, "*.png")
+        public int UniqueFrameCount { get { return _frameCache.Count; } }
+
+        /// <summary>列出一组动作的全部 PNG 文件，按文件名顺序。</summary>
+        public static List<string> ListFrameFiles(string framesRoot, ActionDef def)
+        {
+            string folder = Path.Combine(framesRoot, def.FolderName);
+            if (!Directory.Exists(folder))
+                throw new DirectoryNotFoundException("找不到动作素材文件夹：\n" + folder);
+
+            List<string> files = Directory.GetFiles(folder, "*.png")
                 .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             if (files.Count == 0)
-                throw new FileNotFoundException("动作文件夹内没有 PNG 图片：\n" + folderPath);
+                throw new FileNotFoundException("动作文件夹内没有 PNG 图片：\n" + folder);
 
-            var frames = new List<PetFrame>(files.Count);
-            foreach (string file in files)
-                frames.Add(LoadFrame(file));
-
-            return new ActionClip(Path.GetFileName(folderPath), frameIntervalMs, loop, frames);
+            return files;
         }
 
-        /// <summary>所有帧中不透明内容的包围盒（遮罩像素坐标），用于精确定位与防止拖出屏幕。</summary>
-        public static Int32Rect GetContentBounds(IEnumerable<ActionClip> clips)
+        /// <summary>加载一个 PNG 文件；和之前加载过的某个文件内容完全相同时直接复用同一帧。</summary>
+        public PetFrame LoadFile(string filePath)
+        {
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = File.OpenRead(filePath))
+            {
+                hash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+            }
+
+            PetFrame frame;
+            if (_frameCache.TryGetValue("file:" + hash, out frame))
+                return frame;
+
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                frame = BuildFrame(fs);
+            }
+            _frameCache.Add("file:" + hash, frame);
+            return frame;
+        }
+
+        /// <summary>
+        /// 从素材包（zip）里加载一张图。素材包里相同的图片只存了一份，
+        /// 动作清单里多次引用同一个文件时，这里直接复用。
+        /// </summary>
+        public PetFrame LoadZipEntry(string zipPath, string entryName)
+        {
+            string key = "zip:" + entryName;
+            PetFrame frame;
+            if (_frameCache.TryGetValue(key, out frame))
+                return frame;
+
+            using (ZipArchive zip = ZipFile.OpenRead(zipPath))
+            {
+                ZipArchiveEntry entry = zip.GetEntry(entryName);
+                if (entry == null)
+                    throw new FileNotFoundException("素材包里缺少图片：" + entryName);
+
+                // 先完整读到内存里，解码器需要一个可以随机定位的流
+                using (var memory = new MemoryStream())
+                {
+                    using (Stream stream = entry.Open())
+                    {
+                        stream.CopyTo(memory);
+                    }
+                    memory.Position = 0;
+                    frame = BuildFrame(memory);
+                }
+            }
+
+            _frameCache.Add(key, frame);
+            return frame;
+        }
+
+        /// <summary>素材包里的动作清单文件名。</summary>
+        public const string ManifestEntryName = "actions.txt";
+
+        /// <summary>
+        /// 读取素材包里的动作清单 actions.txt。每行一组动作：“动作标识 | 帧1, 帧2, ...”，
+        /// 以 # 开头的行是说明，空行忽略。
+        /// </summary>
+        public static Dictionary<string, List<string>> ReadManifest(ZipArchive zip)
+        {
+            ZipArchiveEntry entry = zip.GetEntry(ManifestEntryName);
+            if (entry == null)
+                throw new FileNotFoundException("素材包里缺少动作清单 " + ManifestEntryName);
+
+            var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            using (var reader = new StreamReader(entry.Open(), Encoding.UTF8, true))
+            {
+                string line;
+                int lineNo = 0;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    lineNo++;
+                    string text = line.Trim();
+                    if (text.Length == 0 || text[0] == '#')
+                        continue;
+
+                    int bar = text.IndexOf('|');
+                    if (bar <= 0)
+                        throw new InvalidDataException(ManifestEntryName + " 第 " + lineNo + " 行格式不对（应为“动作标识 | 帧, 帧, ...”）：" + text);
+
+                    string key = text.Substring(0, bar).Trim();
+                    List<string> names = text.Substring(bar + 1)
+                        .Split(',')
+                        .Select(s => s.Trim())
+                        .Where(s => s.Length > 0)
+                        .ToList();
+                    if (names.Count == 0)
+                        throw new InvalidDataException(ManifestEntryName + " 第 " + lineNo + " 行没有列出帧文件：" + text);
+
+                    result[key] = names;
+                }
+            }
+            return result;
+        }
+
+        /// <summary>一组帧里不透明内容的包围盒（遮罩像素坐标）。</summary>
+        public static Int32Rect GetContentBounds(IEnumerable<PetFrame> frames)
         {
             int minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
-            foreach (ActionClip clip in clips)
+            foreach (PetFrame frame in frames)
             {
-                foreach (PetFrame frame in clip.Frames)
+                byte[] mask = frame.AlphaMask;
+                int w = frame.MaskWidth, h = frame.MaskHeight;
+                for (int y = 0; y < h; y++)
                 {
-                    byte[] mask = frame.AlphaMask;
-                    int w = frame.MaskWidth, h = frame.MaskHeight;
-                    for (int y = 0; y < h; y++)
+                    int rowStart = y * w;
+                    for (int x = 0; x < w; x++)
                     {
-                        int rowStart = y * w;
-                        for (int x = 0; x < w; x++)
+                        if (mask[rowStart + x] != 0)
                         {
-                            if (mask[rowStart + x] != 0)
-                            {
-                                if (x < minX) minX = x;
-                                if (x > maxX) maxX = x;
-                                if (y < minY) minY = y;
-                                if (y > maxY) maxY = y;
-                            }
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                            if (y < minY) minY = y;
+                            if (y > maxY) maxY = y;
                         }
                     }
                 }
@@ -165,10 +348,10 @@ namespace DesktopPet
         /// 2) 缩小后再清除背景里的极低透明度噪点（此时图小，处理很快）；
         /// 3) 同时提取一份透明度遮罩，供逐像素点击判定使用。
         /// </summary>
-        private static PetFrame LoadFrame(string filePath)
+        private static PetFrame BuildFrame(Stream pngStream)
         {
             FormatConvertedBitmap premultiplied = new FormatConvertedBitmap(
-                DecodePng(filePath), PixelFormats.Pbgra32, null, 0);
+                DecodePng(pngStream), PixelFormats.Pbgra32, null, 0);
             int srcW = premultiplied.PixelWidth;
             int srcH = premultiplied.PixelHeight;
 
@@ -184,20 +367,25 @@ namespace DesktopPet
             frameBitmap.WritePixels(new Int32Rect(0, 0, dstW, dstH), pixels, dstW * 4, 0);
             frameBitmap.Freeze();
 
-            byte[] alphaMask = new byte[dstW * dstH];
-            for (int p = 0, idx = 3; p < alphaMask.Length; p++, idx += 4)
-                alphaMask[p] = pixels[idx];
+            // 遮罩用一半分辨率就够了：和窗口显示大小相当，省内存
+            int maskW = Math.Max(1, dstW / 2);
+            int maskH = Math.Max(1, dstH / 2);
+            byte[] alphaMask = new byte[maskW * maskH];
+            for (int y = 0; y < maskH; y++)
+            {
+                int srcRow = Math.Min(dstH - 1, y * 2) * dstW;
+                int dstRow = y * maskW;
+                for (int x = 0; x < maskW; x++)
+                    alphaMask[dstRow + x] = pixels[(srcRow + Math.Min(dstW - 1, x * 2)) * 4 + 3];
+            }
 
-            return new PetFrame(frameBitmap, dstW, dstH, alphaMask);
+            return new PetFrame(frameBitmap, maskW, maskH, alphaMask);
         }
 
-        private static BitmapSource DecodePng(string filePath)
+        private static BitmapSource DecodePng(Stream stream)
         {
-            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
-                var decoder = new PngBitmapDecoder(fs, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-                return decoder.Frames[0];
-            }
+            var decoder = new PngBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            return decoder.Frames[0];
         }
 
         private static void ClearBackgroundNoise(byte[] pbgraPixels, byte cutoff)
@@ -277,6 +465,302 @@ namespace DesktopPet
                 }
                 return bmp.GetHicon();
             }
+        }
+    }
+
+    /// <summary>
+    /// 动作状态机（纯逻辑，不依赖窗口，可独立测试）。窗口每播完一帧调用一次 Advance。
+    ///
+    /// 规则：
+    ///  - 待机一直循环；每隔 3~5 秒（随机）眨一次眼。时间到了就在当前待机帧播完时开始
+    ///    （最多晚 160 毫秒）：屏幕上是站立姿势就直接闭眼，否则先回到站立姿势再闭眼。
+    ///    眨眼的最后一帧和待机的站立姿势是同一张图，所以从眨眼切回待机不会跳。
+    ///    眨眼只在待机里出现，不会打断别的动作。
+    ///  - 挥手 / 说话 / 开心跳跃 / 转圈：播一遍，播完回到待机。
+    ///  - 坐着睡觉：一直循环；左键短点击后醒来回到待机，这次点击不挥手。
+    ///  - 左键短点击：待机或眨眼时 → 挥手；挥手过程中 → 从头再挥一次；
+    ///    说话 / 跳跃 / 转圈播放期间 → 不响应，免得把动作拦腰切断。
+    /// </summary>
+    internal sealed class PetAnimator
+    {
+        private readonly IDictionary<string, ActionClip> _clips;
+        private readonly Func<double> _random;
+        private readonly long _blinkMinMs;
+        private readonly long _blinkMaxMs;
+
+        private ActionClip _clip;
+        private int _index;
+        private long _nextBlinkAtMs = long.MaxValue;
+
+        /// <summary>显示的帧变化时触发（参数：动作、帧序号）。</summary>
+        public event Action<ActionClip, int> FrameChanged;
+
+        public PetAnimator(IDictionary<string, ActionClip> clips, Func<double> random, long blinkMinMs, long blinkMaxMs)
+        {
+            _clips = clips;
+            _random = random;
+            _blinkMinMs = blinkMinMs;
+            _blinkMaxMs = blinkMaxMs;
+        }
+
+        public ActionClip CurrentClip { get { return _clip; } }
+        public int CurrentIndex { get { return _index; } }
+        public PetFrame CurrentFrame { get { return _clip.Frames[_index]; } }
+        public int CurrentFrameIntervalMs { get { return _clip.Def.FrameIntervalMs; } }
+        public bool IsSleeping { get { return _clip != null && _clip.Def.Behavior == ActionBehavior.SleepLoop; } }
+
+        public bool IsActionReady(string key)
+        {
+            ActionClip clip;
+            return _clips.TryGetValue(key, out clip) && clip.Frames.Count > 0;
+        }
+
+        /// <summary>开始播放：进入待机。</summary>
+        public void Start(long nowMs)
+        {
+            _clip = RequireClip(PetActions.Idle);
+            _index = 0;
+            ScheduleNextBlink(nowMs);
+            RaiseFrameChanged();
+        }
+
+        /// <summary>当前帧播完了一个帧间隔，决定下一帧显示什么。</summary>
+        public void Advance(long nowMs)
+        {
+            ActionDef def = _clip.Def;
+
+            if (def.Behavior == ActionBehavior.Blink)
+            {
+                if (_index + 1 < _clip.Frames.Count)
+                {
+                    _index++;
+                    RaiseFrameChanged();
+                    return;
+                }
+
+                // 眨眼结束。最后一帧如果就是待机的站立姿势，就直接接着播待机第 1 帧
+                PetFrame shown = CurrentFrame;
+                ActionClip idle = RequireClip(PetActions.Idle);
+                _clip = idle;
+                _index = ReferenceEquals(shown, idle.Frames[0]) && idle.Frames.Count > 1 ? 1 : 0;
+                ScheduleNextBlink(nowMs);
+                RaiseFrameChanged();
+                return;
+            }
+
+            if (def.Behavior == ActionBehavior.Idle)
+            {
+                // 眨眼时间到了就眨眼（只会在待机里发生）。当前帧播完时检查，
+                // 所以实际开始时间比预定时间最多晚一个待机帧间隔（160 毫秒）。
+                ActionClip blink;
+                if (nowMs >= _nextBlinkAtMs && _clips.TryGetValue(PetActions.Blink.Key, out blink) && blink.Frames.Count > 0)
+                {
+                    PetFrame shown = CurrentFrame;
+                    _clip = blink;
+                    // 屏幕上已经是站立姿势（和眨眼第 0 帧是同一张图）时，跳过第 0 帧直接开始闭眼；
+                    // 否则先显示第 0 帧（站立姿势），再开始闭眼
+                    _index = ReferenceEquals(shown, blink.Frames[0]) ? 1 : 0;
+                    if (_index >= blink.Frames.Count)
+                        _index = 0;
+                    RaiseFrameChanged();
+                    return;
+                }
+
+                _index = (_index + 1) % _clip.Frames.Count;
+                RaiseFrameChanged();
+                return;
+            }
+
+            if (def.Behavior == ActionBehavior.OneShot)
+            {
+                if (_index + 1 < _clip.Frames.Count)
+                {
+                    _index++;
+                    RaiseFrameChanged();
+                    return;
+                }
+                ReturnToIdle(nowMs);
+                return;
+            }
+
+            // 坐着睡觉等其他循环动作：一直循环
+            _index = (_index + 1) % _clip.Frames.Count;
+            RaiseFrameChanged();
+        }
+
+        /// <summary>左键短点击。返回 true 表示状态机对此做出了反应。</summary>
+        public bool HandleShortClick(long nowMs)
+        {
+            if (_clip == null)
+                return false;
+
+            ActionBehavior behavior = _clip.Def.Behavior;
+            if (behavior == ActionBehavior.SleepLoop)
+            {
+                // 醒来回到待机，这次点击不挥手
+                ReturnToIdle(nowMs);
+                return true;
+            }
+
+            if (behavior == ActionBehavior.OneShot && _clip.Def != PetActions.Wave)
+                return false;
+
+            ActionClip wave;
+            if (!_clips.TryGetValue(PetActions.Wave.Key, out wave) || wave.Frames.Count == 0)
+                return false;
+
+            _clip = wave;
+            _index = 0;
+            RaiseFrameChanged();
+            return true;
+        }
+
+        /// <summary>从菜单选择一个动作（说话 / 开心跳跃 / 转圈 / 坐着睡觉）。</summary>
+        public bool PlayAction(string key, long nowMs)
+        {
+            ActionClip clip;
+            if (key == null || !_clips.TryGetValue(key, out clip)
+                || clip.Def.DisplayName == null || clip.Frames.Count == 0)
+                return false;
+
+            _clip = clip;
+            _index = 0;
+            RaiseFrameChanged();
+            return true;
+        }
+
+        /// <summary>回到待机第 0 帧，并重新安排下一次眨眼。</summary>
+        private void ReturnToIdle(long nowMs)
+        {
+            _clip = RequireClip(PetActions.Idle);
+            _index = 0;
+            ScheduleNextBlink(nowMs);
+            RaiseFrameChanged();
+        }
+
+        private void ScheduleNextBlink(long nowMs)
+        {
+            double span = _blinkMaxMs - _blinkMinMs;
+            _nextBlinkAtMs = nowMs + _blinkMinMs + (long)Math.Round(_random() * span);
+        }
+
+        private ActionClip RequireClip(ActionDef def)
+        {
+            ActionClip clip;
+            if (!_clips.TryGetValue(def.Key, out clip) || clip.Frames.Count == 0)
+                throw new InvalidOperationException("动作素材没有加载：" + def.FolderName);
+            return clip;
+        }
+
+        private void RaiseFrameChanged()
+        {
+            Action<ActionClip, int> handler = FrameChanged;
+            if (handler != null)
+                handler(_clip, _index);
+        }
+    }
+
+    /// <summary>
+    /// 素材从哪里来。有两种摆放方式，程序启动时自动选择：
+    ///  1. 素材包：一个「桌宠素材包.zip」，里面每张不同的图只存一份，
+    ///     由 actions.txt 写明每个动作按什么顺序引用哪些图（重复的帧不重复存）；
+    ///  2. 散图文件夹：原来的「透明PNG动作帧」文件夹，每组动作一个子文件夹，
+    ///     按文件名顺序播放（程序会自动识别内容相同的图片，只加载一份）。
+    /// </summary>
+    internal static class PetAssets
+    {
+        public const string PackageFileName = "桌宠素材包.zip";
+        public const string LooseFolderName = "透明PNG动作帧";
+
+        /// <summary>
+        /// 依次在 baseDir 和它的上一级目录里找素材：先找素材包，再找散图文件夹。
+        /// 返回素材所在的目录，找不到返回 null。
+        /// </summary>
+        public static string FindAssetsRoot(string baseDir, out bool usePackage)
+        {
+            string[] candidates =
+            {
+                baseDir,
+                Path.GetFullPath(Path.Combine(baseDir, ".."))
+            };
+
+            foreach (string dir in candidates)
+            {
+                if (File.Exists(Path.Combine(dir, PackageFileName)))
+                {
+                    usePackage = true;
+                    return dir;
+                }
+            }
+
+            foreach (string dir in candidates)
+            {
+                string loose = Path.Combine(dir, LooseFolderName);
+                if (PetActions.All.All(def => Directory.Exists(Path.Combine(loose, def.FolderName))))
+                {
+                    usePackage = false;
+                    return dir;
+                }
+            }
+
+            usePackage = false;
+            return null;
+        }
+
+        /// <summary>
+        /// 为每组动作准备按播放顺序排列的帧加载器，调用一次得到一帧。
+        /// 素材不完整时抛出异常，由启动代码提示用户。
+        /// </summary>
+        public static Dictionary<string, List<Func<PetFrame>>> BuildFrameLoaders(
+            string assetsRoot, bool usePackage, PetAssetLoader loader)
+        {
+            var result = new Dictionary<string, List<Func<PetFrame>>>();
+
+            if (usePackage)
+            {
+                string zipPath = Path.Combine(assetsRoot, PackageFileName);
+                using (ZipArchive zip = ZipFile.OpenRead(zipPath))
+                {
+                    var entryNames = new HashSet<string>(
+                        zip.Entries.Select(entry => entry.FullName), StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, List<string>> manifest = PetAssetLoader.ReadManifest(zip);
+
+                    foreach (ActionDef def in PetActions.All)
+                    {
+                        List<string> names;
+                        if (!manifest.TryGetValue(def.Key, out names))
+                            throw new FileNotFoundException(
+                                "素材包的动作清单里没有「" + def.FolderName + "」这一组。");
+
+                        var loaders = new List<Func<PetFrame>>(names.Count);
+                        foreach (string name in names)
+                        {
+                            if (!entryNames.Contains(name))
+                                throw new FileNotFoundException("素材包里缺少图片：" + name);
+
+                            string entryName = name;
+                            loaders.Add(() => loader.LoadZipEntry(zipPath, entryName));
+                        }
+                        result[def.Key] = loaders;
+                    }
+                }
+            }
+            else
+            {
+                string loose = Path.Combine(assetsRoot, LooseFolderName);
+                foreach (ActionDef def in PetActions.All)
+                {
+                    var loaders = new List<Func<PetFrame>>();
+                    foreach (string path in PetAssetLoader.ListFrameFiles(loose, def))
+                    {
+                        string filePath = path;
+                        loaders.Add(() => loader.LoadFile(filePath));
+                    }
+                    result[def.Key] = loaders;
+                }
+            }
+
+            return result;
         }
     }
 
@@ -373,6 +857,7 @@ namespace DesktopPet
     {
         /// <summary>透明度高于此值的像素才算“点在角色身上”。</summary>
         internal const byte HitAlphaThreshold = 20;
+
         private PetFrame _currentFrame;
 
         public PetSpriteView()
@@ -407,14 +892,171 @@ namespace DesktopPet
     }
 
     /// <summary>
-    /// 桌宠主窗口：待机循环 + 按住拖动 + 短点击挥手一次。
+    /// 帧时钟：精确到毫秒的“该换下一帧了”通知。
+    ///
+    /// WPF 自带的 DispatcherTimer 实际只能精确到约 15.6 毫秒：110 毫秒一帧的动作会被拖成 125 毫秒，
+    /// 而且每帧长短不一。这里改用一个后台线程等待 Windows 的高精度定时器
+    /// （Windows 10 1803 以上都有），到点后把回调交给界面线程；老系统没有高精度定时器时退回普通定时器。
+    /// </summary>
+    internal sealed class PetFrameClock : IDisposable
+    {
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr attributes, string name, uint flags, uint access);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period, IntPtr completionRoutine, IntPtr argument, bool resume);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(uint period);
+
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(uint period);
+
+        private const uint Synchronize = 0x00100000;
+        private const uint ModifyState = 0x00000002;
+        private const uint HighResolution = 0x00000002;
+
+        /// <summary>可以用来等待的定时器句柄。</summary>
+        private sealed class TimerHandle : WaitHandle
+        {
+            public TimerHandle(SafeWaitHandle handle) { SafeWaitHandle = handle; }
+        }
+
+        private readonly Dispatcher _dispatcher;
+        private readonly Action _tick;
+        private readonly TimerHandle _timer;
+        private readonly AutoResetEvent _wakeup = new AutoResetEvent(false);
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private readonly Thread _thread;
+        private readonly bool _raisedTimerResolution;
+
+        // 这两个值在界面线程和后台线程之间传递
+        private volatile int _version;      // 每安排一次就加一；带着旧编号的到点通知会被丢弃
+        private long _dueMs;                // 下一帧到点的时刻（_clock 的毫秒数）
+        private volatile bool _disposed;
+
+        /// <param name="tick">到点时在界面线程上调用的回调。</param>
+        public PetFrameClock(Dispatcher dispatcher, Action tick)
+        {
+            _dispatcher = dispatcher;
+            _tick = tick;
+
+            // 不带“手动复位”：一次等待结束时定时器自动回到未触发状态。
+            // （ResetEvent 对定时器不起作用，手动复位的定时器触发后会一直处于已触发状态。）
+            SafeWaitHandle handle = CreateWaitableTimerEx(IntPtr.Zero, null, HighResolution, Synchronize | ModifyState);
+            if (handle == null || handle.IsInvalid)
+            {
+                // 老系统没有高精度定时器：用普通定时器，并把本进程的计时精度提到 1 毫秒
+                handle = CreateWaitableTimerEx(IntPtr.Zero, null, 0, Synchronize | ModifyState);
+                if (handle == null || handle.IsInvalid)
+                    throw new InvalidOperationException("无法创建定时器。");
+                timeBeginPeriod(1);
+                _raisedTimerResolution = true;
+            }
+
+            _timer = new TimerHandle(handle);
+            _thread = new Thread(Run) { IsBackground = true, Name = "PetFrameClock" };
+            _thread.Start();
+        }
+
+        /// <summary>多少毫秒后换下一帧。再次调用会取代之前的安排。</summary>
+        public void Schedule(int delayMs)
+        {
+            if (_disposed)
+                return;
+            _dueMs = _clock.ElapsedMilliseconds + Math.Max(0, delayMs);
+            _version++;
+            _wakeup.Set();
+        }
+
+        // 后台线程的主循环。触发过的定时器不再等待（它不会自己复位），
+        // 发完通知后只等界面线程的下一次安排；重新安排时 SetWaitableTimer 会让定时器回到未触发状态。
+        private void Run()
+        {
+            var handles = new WaitHandle[] { _timer, _wakeup };
+            while (!_disposed)
+            {
+                // 等界面线程安排下一帧
+                _wakeup.WaitOne();
+
+                while (!_disposed)
+                {
+                    int version = _version;
+                    long remaining = Thread.VolatileRead(ref _dueMs) - _clock.ElapsedMilliseconds;
+                    if (remaining <= 0)
+                    {
+                        Dispatch(version);
+                        break;
+                    }
+
+                    long dueTime = -remaining * 10000;     // 负数 = 从现在起多久之后，单位 100 纳秒
+                    if (!SetWaitableTimer(_timer.SafeWaitHandle, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+                    {
+                        // 极少见：定时器设不上。用普通等待顶替，动画不会停
+                        _wakeup.WaitOne((int)Math.Min(remaining, 500));
+                        if (_disposed)
+                            return;
+                        if (_version == version)
+                        {
+                            Dispatch(version);
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // 到点之前只等两件事：定时器到点，或者界面线程重新安排了（关闭程序时也会被叫醒）
+                    if (WaitHandle.WaitAny(handles) == 0)
+                    {
+                        if (_disposed)
+                            return;
+                        Dispatch(version);
+                        break;
+                    }
+                    // 被重新安排或叫醒：回到循环开头，按新的安排重新设定定时器
+                }
+            }
+        }
+
+        /// <summary>把到点通知交给界面线程。如果交给界面线程之前又被重新安排过，这一份就作废。</summary>
+        private void Dispatch(int version)
+        {
+            try
+            {
+                // 用普通优先级而不是渲染优先级：右键菜单弹出之后，渲染优先级的处理会被拖慢，
+                // 换帧就不准时了；换帧本身只是记下“现在显示哪一帧”，真正的绘制在紧接着的渲染里完成。
+                _dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
+                {
+                    if (version == _version)
+                        _tick();
+                }));
+            }
+            catch (Exception)
+            {
+                // 窗口正在关闭时，界面线程可能已经停了
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _wakeup.Set();
+            if (!_thread.Join(1000))
+                return;                 // 线程还没退出就不动它的句柄，免得它在用的时候被释放
+            if (_raisedTimerResolution)
+                timeEndPeriod(1);
+            _timer.Dispose();
+            _wakeup.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 桌宠主窗口。
     /// 鼠标在窗口消息层直接处理（桌宠类程序的经典做法），逐像素判断是否点在角色身上。
     /// </summary>
     public sealed class PetWindow : Window
     {
-        private const string IdleKey = "idle";
-        private const string WaveKey = "wave";
-
         private const int WM_MOUSEMOVE = 0x0200;
         private const int WM_LBUTTONDOWN = 0x0201;
         private const int WM_LBUTTONUP = 0x0202;
@@ -422,19 +1064,46 @@ namespace DesktopPet
         private const int WM_MOUSEACTIVATE = 0x0021;
         private const int WM_CANCELMODE = 0x001F;
         private const int WM_CAPTURECHANGED = 0x0215;
+        private const int WM_DISPLAYCHANGE = 0x007E;   // 分辩率或显示器数量变化
         private const int MK_LBUTTON = 0x0001;
         private const int MA_NOACTIVATE = 3;
+        private const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMonitorInfo
+        {
+            public int cbSize;
+            public NativeRect rcMonitor;
+            public NativeRect rcWork;
+            public uint dwFlags;
+        }
 
         private readonly Dictionary<string, ActionClip> _clips = new Dictionary<string, ActionClip>();
+        // 每组动作的帧加载器，按播放顺序排列；调用一次得到一帧（相同的图片会复用同一帧）
+        private readonly Dictionary<string, List<Func<PetFrame>>> _frameLoaders;
+        private readonly Dictionary<string, List<PetFrame>> _loadingFrames = new Dictionary<string, List<PetFrame>>();
+        private readonly Dictionary<string, MenuItem> _actionMenuItems = new Dictionary<string, MenuItem>();
+        private readonly Dictionary<string, WinForms.ToolStripMenuItem> _trayActionItems = new Dictionary<string, WinForms.ToolStripMenuItem>();
+        private readonly Queue<KeyValuePair<ActionDef, Func<PetFrame>>> _loadQueue = new Queue<KeyValuePair<ActionDef, Func<PetFrame>>>();
+        private readonly Random _random = new Random();
+
         private readonly PetSpriteView _spriteView = new PetSpriteView();
-        private readonly DispatcherTimer _animTimer = new DispatcherTimer(DispatcherPriority.Render);
+        private readonly PetAssetLoader _loader = new PetAssetLoader();
+        private readonly PetFrameClock _frameClock;
+        private readonly DispatcherTimer _loadTimer = new DispatcherTimer(DispatcherPriority.Background);
         private readonly DragClickTracker _tracker = new DragClickTracker(PetSettings.DragThresholdDip, PetSettings.ShortClickMaxMs);
+        private readonly PetAnimator _animator;
         private readonly ContextMenu _contextMenu;
 
-        private ActionClip _currentClip;
-        private int _currentFrameIndex;
+        private bool _allClipsLoaded;
 
-        // 角色不透明内容相对窗口四边的留白（DIP）
+        // 角色站立时，不透明内容相对窗口四边的留白（DIP）
         private Thickness _contentMargin;
         private Rect _dragBounds;
 
@@ -450,7 +1119,15 @@ namespace DesktopPet
         [DllImport("user32.dll")]
         private static extern bool DestroyIcon(IntPtr hIcon);
 
-        public PetWindow(string framesRootDir)
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref NativeMonitorInfo lpmi);
+
+        /// <param name="assetsRoot">素材所在目录（素材包或「透明PNG动作帧」文件夹的上一级）</param>
+        /// <param name="usePackage">true = 从素材包（zip）读取；false = 从散图文件夹读取</param>
+        public PetWindow(string assetsRoot, bool usePackage)
         {
             Title = "桌面宠物";
             Width = PetSettings.DisplayWidth;
@@ -467,19 +1144,28 @@ namespace DesktopPet
 
             Content = _spriteView;
 
-            // 第一版只加载「待机」和「挥手」
-            _clips[IdleKey] = PetAssetLoader.LoadClip(Path.Combine(framesRootDir, "待机"), PetSettings.IdleFrameIntervalMs, true);
-            _clips[WaveKey] = PetAssetLoader.LoadClip(Path.Combine(framesRootDir, "挥手"), PetSettings.WaveFrameIntervalMs, false);
+            // 列出七组动作的帧；待机和眨眼启动时马上要用，先同步加载
+            PetTrace.Log("assets\t" + (usePackage ? "package" : "loose") + "\t" + assetsRoot);
+            _frameLoaders = PetAssets.BuildFrameLoaders(assetsRoot, usePackage, _loader);
+            LoadClipNow(PetActions.Idle);
+            LoadClipNow(PetActions.Blink);
+
+            _animator = new PetAnimator(_clips, _random.NextDouble, PetSettings.BlinkMinIntervalMs, PetSettings.BlinkMaxIntervalMs);
+            _animator.FrameChanged += OnAnimatorFrameChanged;
+
             ComputeContentMargin();
             _contextMenu = BuildContextMenu();
             InitTrayIcon();
+            EnqueueRemainingClips();
 
-            // 初始化阶段产生的大量临时解码位图立即回收，避免常驻内存虚高
+            // 初始化阶段产生的临时解码位图立即回收，避免常驻内存虚高
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
 
-            _animTimer.Tick += OnAnimationTick;
+            _frameClock = new PetFrameClock(Dispatcher, OnFrameClockTick);
+            _loadTimer.Interval = TimeSpan.FromMilliseconds(PetSettings.LoadSliceIntervalMs);
+            _loadTimer.Tick += LoadNextPending;
             Loaded += OnWindowLoaded;
             Closing += OnWindowClosing;
 
@@ -494,12 +1180,78 @@ namespace DesktopPet
                 source.AddHook(WindowProc);
         }
 
-        // ---------------- 素材与几何 ----------------
+        // ---------------- 素材加载 ----------------
+
+        private void LoadClipNow(ActionDef def)
+        {
+            List<PetFrame> frames = _frameLoaders[def.Key].Select(load => load()).ToList();
+            _clips[def.Key] = new ActionClip(def, frames);
+        }
+
+        /// <summary>其余动作排进队列，窗口显示出来之后一帧一帧地加载，启动不会被拖慢。</summary>
+        private void EnqueueRemainingClips()
+        {
+            foreach (ActionDef def in PetActions.All)
+            {
+                if (_clips.ContainsKey(def.Key))
+                    continue;
+                foreach (Func<PetFrame> load in _frameLoaders[def.Key])
+                    _loadQueue.Enqueue(new KeyValuePair<ActionDef, Func<PetFrame>>(def, load));
+            }
+        }
+
+        private void LoadNextPending(object sender, EventArgs e)
+        {
+            if (_allClipsLoaded)
+                return;
+            if (_loadQueue.Count == 0)
+            {
+                _allClipsLoaded = true;
+                _loadTimer.Stop();
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                PetTrace.Log("loaded-all\tunique=" + _loader.UniqueFrameCount);
+                return;
+            }
+
+            KeyValuePair<ActionDef, Func<PetFrame>> item = _loadQueue.Dequeue();
+            ActionDef def = item.Key;
+            try
+            {
+                List<PetFrame> frames;
+                if (!_loadingFrames.TryGetValue(def.Key, out frames))
+                {
+                    frames = new List<PetFrame>();
+                    _loadingFrames[def.Key] = frames;
+                }
+                frames.Add(item.Value());
+
+                if (frames.Count == _frameLoaders[def.Key].Count)
+                {
+                    _clips[def.Key] = new ActionClip(def, frames);
+                    PetTrace.Log("loaded\t" + def.Key + "\t" + frames.Count);
+                    UpdateMenuEnabledState();
+                }
+            }
+            catch (Exception ex)
+            {
+                // 某张图坏了：桌宠继续用已加载的动作，不让整个程序崩掉
+                _allClipsLoaded = true;
+                _loadTimer.Stop();
+                _loadQueue.Clear();
+                PetTrace.Log("load-error\t" + def.Key + "\t" + ex.Message);
+                MessageBox.Show(
+                    "动作「" + def.FolderName + "」有一张图片加载失败，这个动作暂时不能用。\n" + ex.Message,
+                    "桌面宠物", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
 
         private void ComputeContentMargin()
         {
-            Int32Rect bounds = PetAssetLoader.GetContentBounds(_clips.Values);
-            PetFrame frame = _clips[IdleKey].Frames[0];
+            ActionClip idle = _clips[PetActions.Idle.Key];
+            PetFrame frame = idle.Frames[0];
+            Int32Rect bounds = PetAssetLoader.GetContentBounds(idle.Frames);
             if (bounds.Width <= 0 || bounds.Height <= 0 || frame.MaskWidth <= 0 || frame.MaskHeight <= 0)
             {
                 _contentMargin = new Thickness();
@@ -515,26 +1267,21 @@ namespace DesktopPet
                 (frame.MaskHeight - bounds.Y - bounds.Height) * sy);
         }
 
-        /// <summary>角色可见部分（不含透明留白）在屏幕上的矩形。</summary>
-        private Rect CharacterRect(double windowLeft, double windowTop)
-        {
-            return new Rect(
-                windowLeft + _contentMargin.Left,
-                windowTop + _contentMargin.Top,
-                Math.Max(1.0, Width - _contentMargin.Left - _contentMargin.Right),
-                Math.Max(1.0, Height - _contentMargin.Top - _contentMargin.Bottom));
-        }
-
         // ---------------- 动画 ----------------
 
         private void OnWindowLoaded(object sender, RoutedEventArgs e)
         {
-            PlayClip(IdleKey);
+            DriveFrame(() => { _animator.Start(PetClock.NowMs); return true; });
+            _loadTimer.Start();
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         }
 
         private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            _animTimer.Stop();
+            PetTrace.Log("exit");
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            _frameClock.Dispose();
+            _loadTimer.Stop();
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;
@@ -548,48 +1295,31 @@ namespace DesktopPet
             }
         }
 
-        private void PlayClip(string key)
+        // 这一帧开始显示的时刻。下一帧的计时从这里算起，
+        // 处理这一帧花掉的时间不占帧长，动画才不会越播越慢。
+        private long _frameShownMs;
+
+        /// <summary>驱动一次状态机（换帧 / 跟进下一帧）。它如果换了帧，这一帧从“现在”开始计时。</summary>
+        private bool DriveFrame(Func<bool> drive)
         {
-            ActionClip clip;
-            if (!_clips.TryGetValue(key, out clip) || clip.Frames.Count == 0)
-                return;
-
-            _currentClip = clip;
-            _currentFrameIndex = 0;
-            _spriteView.SetFrame(clip.Frames[0]);
-
-            _animTimer.Stop();
-            _animTimer.Interval = TimeSpan.FromMilliseconds(clip.FrameIntervalMs);
-            _animTimer.Start();
+            _frameShownMs = PetClock.NowMs;
+            return drive();
         }
 
-        private void OnAnimationTick(object sender, EventArgs e)
+        private void OnAnimatorFrameChanged(ActionClip clip, int index)
         {
-            if (_currentClip == null || _currentClip.Frames.Count == 0)
-                return;
+            _spriteView.SetFrame(clip.Frames[index]);
+            PetTrace.Log("frame\t" + clip.Def.Key + "\t" + index);
 
-            _currentFrameIndex++;
-            if (_currentFrameIndex >= _currentClip.Frames.Count)
-            {
-                if (_currentClip.Loop)
-                {
-                    _currentFrameIndex = 0;
-                }
-                else
-                {
-                    // 挥手只播一遍，播完回到待机
-                    PlayClip(IdleKey);
-                    return;
-                }
-            }
-            _spriteView.SetFrame(_currentClip.Frames[_currentFrameIndex]);
+            // 每组动作的帧间隔不同，换帧时按当前动作的间隔重新计时
+            int remaining = clip.Def.FrameIntervalMs - (int)(PetClock.NowMs - _frameShownMs);
+            _frameClock.Schedule(remaining);
         }
 
-        private void TriggerWaveOnce()
+        /// <summary>帧时钟到点：当前帧播完了一个帧间隔，决定下一帧显示什么。</summary>
+        private void OnFrameClockTick()
         {
-            if (_currentClip != null && _currentClip.Key == WaveKey)
-                return;
-            PlayClip(WaveKey);
+            DriveFrame(() => { _animator.Advance(PetClock.NowMs); return true; });
         }
 
         // ---------------- 鼠标消息：拖动 / 短点击 / 右键菜单 ----------------
@@ -655,11 +1385,14 @@ namespace DesktopPet
                         if (wasDragging)
                         {
                             // 拖动结束：保证角色完整留在某一块屏幕的工作区内，绝不丢失
+                            PetTrace.Log("drag-end");
                             EnsureInsideNearestWorkArea();
                         }
                         if (isShortClick)
                         {
-                            TriggerWaveOnce();
+                            bool wasSleeping = _animator.IsSleeping;
+                            bool reacted = DriveFrame(() => _animator.HandleShortClick(PetClock.NowMs));
+                            PetTrace.Log(reacted ? (wasSleeping ? "click\twake" : "click\twave") : "click\tignored\t" + _animator.CurrentClip.Def.Key);
                         }
                         break;
                     }
@@ -680,17 +1413,36 @@ namespace DesktopPet
 
                 case WM_CANCELMODE:
                 case WM_CAPTURECHANGED:
+                {
+                    // 鼠标捕获被系统或别的窗口拿走：取消本次按压，不触发点击
+                    if (_tracker.IsPressed)
                     {
-                        // 鼠标捕获被系统或别的窗口拿走：取消本次按压，不触发点击
-                        if (_tracker.IsPressed)
-                        {
-                            CancelPress();
-                            EnsureInsideNearestWorkArea();
-                        }
+                        CancelPress();
+                        EnsureInsideNearestWorkArea();
+                    }
+                    break;
+                }
+
+                case WM_DISPLAYCHANGE:
+                    {
+                        // 分辩率或显示器数量变了：屏幕的可用区域跟着变。角色本来就好好在屏幕里时什么都不做；
+                        // 落到可用区域外才拉回来。
+                        if (!_tracker.IsPressed)
+                            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(EnsureInsideNearestWorkArea));
                         break;
                     }
             }
             return IntPtr.Zero;
+        }
+
+        /// <summary>任务栏显隐或挪了位置、锁屏后解锁，系统广播的是 WM_SETTINGCHANGE。这条消息在轮到本窗口的
+        /// 窗口过程之前就已被 WPF 处理掉，所以改由 SystemEvents 转发过来。事件在别的线程上触发，切回界面线程再处理。</summary>
+        private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            PetTrace.Log("pref-changed\t" + e.Category);
+            if (_tracker.IsPressed)
+                return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(EnsureInsideNearestWorkArea));
         }
 
         private static int LowWord(IntPtr value)
@@ -713,13 +1465,12 @@ namespace DesktopPet
 
         private bool IsOnCharacter(int clientPxX, int clientPxY)
         {
-            if (_currentClip == null || _currentFrameIndex >= _currentClip.Frames.Count || ActualWidth <= 0 || ActualHeight <= 0)
+            if (_animator == null || _animator.CurrentClip == null || ActualWidth <= 0 || ActualHeight <= 0)
                 return false;
-
-            PetFrame frame = _currentClip.Frames[_currentFrameIndex];
 
             double sx, sy;
             GetDpiScale(out sx, out sy);
+            PetFrame frame = _animator.CurrentFrame;
             return frame.IsOpaqueAt((clientPxX / sx) / ActualWidth, (clientPxY / sy) / ActualHeight, PetSpriteView.HitAlphaThreshold);
         }
 
@@ -736,6 +1487,7 @@ namespace DesktopPet
 
         private void OpenContextMenu(int clientPxX, int clientPxY)
         {
+            UpdateMenuEnabledState();
             double sx, sy;
             GetDpiScale(out sx, out sy);
             _contextMenu.PlacementTarget = this;
@@ -792,7 +1544,7 @@ namespace DesktopPet
             return new Rect(new Point(left, top), new Point(right, bottom));
         }
 
-        /// <summary>让角色可见部分完整落在 bounds 内。</summary>
+        /// <summary>让角色站立时的可见部分完整落在 bounds 内。</summary>
         private void ClampCharacterInto(Rect bounds, ref double left, ref double top)
         {
             double minLeft = bounds.Left - _contentMargin.Left;
@@ -806,45 +1558,22 @@ namespace DesktopPet
             if (top > maxTop) top = maxTop;
         }
 
-        /// <summary>松手后：若角色没有完整落在任何一块屏幕工作区内，就收进重叠最多（或最近）的那块。</summary>
+        /// <summary>若角色没有完整落在所在屏幕的工作区内，就收回去。
+        /// 工作区每次都向系统现查（不经过会过期的缓存）：任务栏显隐、分辩率变化、锁屏再解锁之后，
+        /// 拿到的也是此刻的真实值。多块屏幕时取与窗口重叠最多（都不重叠时离得最近）的那块。</summary>
         private void EnsureInsideNearestWorkArea()
         {
             double sx, sy;
             GetDpiScale(out sx, out sy);
 
-            Rect character = CharacterRect(Left, Top);
-            Point characterCenter = character.TopLeft + new Vector(character.Width / 2, character.Height / 2);
-
-            WinForms.Screen bestByOverlap = null;
-            double bestOverlap = 0;
-            WinForms.Screen bestByDistance = null;
-            double bestDistance = double.PositiveInfinity;
-
-            foreach (WinForms.Screen screen in WinForms.Screen.AllScreens)
-            {
-                Rect wa = ToDipRect(screen.WorkingArea, sx, sy);
-                Rect intersection = Rect.Intersect(character, wa);
-                double overlap = intersection.IsEmpty ? 0 : intersection.Width * intersection.Height;
-                if (overlap > bestOverlap)
-                {
-                    bestOverlap = overlap;
-                    bestByOverlap = screen;
-                }
-
-                Point waCenter = new Point(wa.Left + wa.Width / 2, wa.Top + wa.Height / 2);
-                double distance = (characterCenter - waCenter).Length;
-                if (distance < bestDistance)
-                {
-                    bestDistance = distance;
-                    bestByDistance = screen;
-                }
-            }
-
-            WinForms.Screen target = bestByOverlap ?? bestByDistance;
-            if (target == null)
+            var monitorInfo = new NativeMonitorInfo();
+            monitorInfo.cbSize = Marshal.SizeOf(typeof(NativeMonitorInfo));
+            IntPtr monitor = MonitorFromWindow(new WindowInteropHelper(this).Handle, MONITOR_DEFAULTTONEAREST);
+            if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref monitorInfo))
                 return;
 
-            Rect workArea = ToDipRect(target.WorkingArea, sx, sy);
+            NativeRect work = monitorInfo.rcWork;
+            Rect workArea = ToDipRect(new Drawing.Rectangle(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top), sx, sy);
             double left = Left, top = Top;
             ClampCharacterInto(workArea, ref left, ref top);
             if (left != Left || top != Top)
@@ -872,9 +1601,22 @@ namespace DesktopPet
         {
             var menu = new ContextMenu();
 
+            foreach (ActionDef def in PetActions.All)
+            {
+                if (def.DisplayName == null)
+                    continue;
+
+                ActionDef action = def;
+                var item = new MenuItem { Header = def.DisplayName };
+                item.Click += (s, e) => PlayMenuAction(action);
+                menu.Items.Add(item);
+                _actionMenuItems[def.Key] = item;
+            }
+
+            menu.Items.Add(new Separator());
+
             var resetItem = new MenuItem { Header = "回到默认位置（右下角）" };
             resetItem.Click += (s, e) => ResetToDefaultPosition();
-
             var exitItem = new MenuItem { Header = "退出桌宠" };
             exitItem.Click += (s, e) => Close();
 
@@ -884,11 +1626,36 @@ namespace DesktopPet
             return menu;
         }
 
+        private void PlayMenuAction(ActionDef def)
+        {
+            bool played = DriveFrame(() => _animator.PlayAction(def.Key, PetClock.NowMs));
+            PetTrace.Log(played ? "action\t" + def.Key : "action-unavailable\t" + def.Key);
+        }
+
+        /// <summary>动作还没加载完时，菜单里对应的项是灰的。</summary>
+        private void UpdateMenuEnabledState()
+        {
+            foreach (ActionDef def in PetActions.All)
+            {
+                if (def.DisplayName == null)
+                    continue;
+
+                bool ready = _animator.IsActionReady(def.Key);
+                MenuItem item;
+                if (_actionMenuItems.TryGetValue(def.Key, out item) && item != null)
+                    item.IsEnabled = ready;
+                WinForms.ToolStripMenuItem trayItem;
+                if (_trayActionItems.TryGetValue(def.Key, out trayItem) && trayItem != null)
+                    trayItem.Enabled = ready;
+            }
+        }
+
         private void InitTrayIcon()
         {
+            ActionClip idle = _clips[PetActions.Idle.Key];
             _trayIconHandle = PetAssetLoader.CreateTrayIconHandle(
-                _clips[IdleKey].Frames[0],
-                PetAssetLoader.GetContentBounds(_clips.Values));
+                idle.Frames[0],
+                PetAssetLoader.GetContentBounds(idle.Frames));
 
             _trayIcon = new WinForms.NotifyIcon
             {
@@ -900,6 +1667,19 @@ namespace DesktopPet
             };
 
             var trayMenu = new WinForms.ContextMenuStrip();
+            foreach (ActionDef def in PetActions.All)
+            {
+                if (def.DisplayName == null)
+                    continue;
+
+                ActionDef action = def;
+                var item = new WinForms.ToolStripMenuItem(def.DisplayName);
+                item.Click += (s, e) => PlayMenuAction(action);
+                trayMenu.Items.Add(item);
+                _trayActionItems[def.Key] = item;
+            }
+
+            trayMenu.Items.Add(new WinForms.ToolStripSeparator());
             var resetItem = new WinForms.ToolStripMenuItem("回到默认位置（右下角）");
             resetItem.Click += (s, e) => ResetToDefaultPosition();
             var exitItem = new WinForms.ToolStripMenuItem("退出桌宠");
@@ -909,12 +1689,13 @@ namespace DesktopPet
             trayMenu.Items.Add(new WinForms.ToolStripSeparator());
             trayMenu.Items.Add(exitItem);
             _trayIcon.ContextMenuStrip = trayMenu;
+
+            UpdateMenuEnabledState();
         }
     }
 
     public static class Program
     {
-        private const string FramesFolderName = "透明PNG动作帧";
         private const string SingleInstanceMutexName = "Local\\DesktopPet_V1_SingleInstance_Mutex";
 
         [STAThread]
@@ -935,11 +1716,16 @@ namespace DesktopPet
                     return;
                 }
 
-                string framesRoot = ResolveFramesRoot();
-                if (framesRoot == null)
+                bool usePackage;
+                string assetsRoot = PetAssets.FindAssetsRoot(AppDomain.CurrentDomain.BaseDirectory, out usePackage);
+                if (assetsRoot == null)
                 {
                     MessageBox.Show(
-                        "未找到「" + FramesFolderName + "」文件夹（里面需要有「待机」和「挥手」）。\n请把程序放回素材合集文件夹内再运行。",
+                        "未找到桌宠素材。\n\n"
+                        + "请把素材包「" + PetAssets.PackageFileName + "」放在「桌宠程序」文件夹旁边；\n"
+                        + "或者放一个「" + PetAssets.LooseFolderName + "」文件夹，里面包含这几组动作的子文件夹："
+                        + PetActions.All.Select(d => d.FolderName).Aggregate((a, b) => a + "、" + b)
+                        + "。",
                         "找不到桌宠素材", MessageBoxButton.OK, MessageBoxImage.Error);
                     return;
                 }
@@ -947,7 +1733,7 @@ namespace DesktopPet
                 try
                 {
                     var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-                    app.Run(new PetWindow(framesRoot));
+                    app.Run(new PetWindow(assetsRoot, usePackage));
                 }
                 catch (Exception ex)
                 {
@@ -955,24 +1741,6 @@ namespace DesktopPet
                         MessageBoxButton.OK, MessageBoxImage.Error);
                 }
             }
-        }
-
-        /// <summary>依次尝试：程序所在目录 → 上一级目录（即素材合集根目录）。</summary>
-        private static string ResolveFramesRoot()
-        {
-            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-            string[] candidates =
-            {
-                Path.Combine(exeDir, FramesFolderName),
-                Path.GetFullPath(Path.Combine(exeDir, "..", FramesFolderName))
-            };
-
-            foreach (string path in candidates)
-            {
-                if (Directory.Exists(Path.Combine(path, "待机")) && Directory.Exists(Path.Combine(path, "挥手")))
-                    return path;
-            }
-            return null;
         }
     }
 }

@@ -25,7 +25,7 @@ set "WPF_DIR=%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\WPF"
 if not exist "%WPF_DIR%\PresentationFramework.dll" set "WPF_DIR=%SystemRoot%\Microsoft.NET\Framework\v4.0.30319\WPF"
 
 echo 正在编译桌面宠物程序...
-"%CSC%" /nologo /utf8output /codepage:65001 /target:winexe /optimize+ /win32manifest:"%DIR%app.manifest" /out:"%DIR%DesktopPet.exe" /r:"%WPF_DIR%\PresentationCore.dll" /r:"%WPF_DIR%\PresentationFramework.dll" /r:"%WPF_DIR%\WindowsBase.dll" /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll "%DIR%DesktopPet.cs"
+"%CSC%" /nologo /utf8output /codepage:65001 /target:winexe /optimize+ /win32manifest:"%DIR%app.manifest" /out:"%DIR%DesktopPet.exe" /r:"%WPF_DIR%\PresentationCore.dll" /r:"%WPF_DIR%\PresentationFramework.dll" /r:"%WPF_DIR%\WindowsBase.dll" /r:System.Xaml.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "%DIR%DesktopPet.cs"
 
 if errorlevel 1 (
     echo.
