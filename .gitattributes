@@ -1,0 +1,6 @@
+# 批处理必须保持 Windows 换行（CRLF），否则 cmd 可能解析出错
+*.bat text eol=crlf
+
+# 二进制文件，禁止换行符转换
+*.png binary
+*.exe binary
