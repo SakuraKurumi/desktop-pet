@@ -51,19 +51,23 @@ namespace DesktopPet
         public const int JumpFrameIntervalMs = 110;
         public const int TurnFrameIntervalMs = 120;
         public const int SleepFrameIntervalMs = 240;
+        public const int LookFrameIntervalMs = 170;
+        public const int YawnFrameIntervalMs = 170;
+        public const int HugFrameIntervalMs = 170;
+        public const int PeekFrameIntervalMs = 80;
 
         /// <summary>待机时，两次眨眼之间相隔的时间在这个范围内随机（毫秒）。</summary>
         public const int BlinkMinIntervalMs = 8000;
         public const int BlinkMaxIntervalMs = 15000;
 
         /// <summary>自动动作：上一个动作结束后，隔这么久（随机）自动播放一个动作（毫秒）。</summary>
-        public const int AutoActionMinDelayMs = 30000;
-        public const int AutoActionMaxDelayMs = 60000;
+        public const int AutoActionMinDelayMs = 10000;
+        public const int AutoActionMaxDelayMs = 30000;
 
         /// <summary>自动睡觉：至少这么久没有操作桌宠，才可能自动睡着（毫秒）。</summary>
         public const int AutoSleepUserIdleMs = 120000;
 
-        /// <summary>到了自动动作的时间点时，改成睡觉的概率（百分比）；其余情况在四个动作里挑。</summary>
+        /// <summary>到了自动动作的时间点时，改成睡觉的概率（百分比）；其余情况在随机动作里挑。</summary>
         public const int AutoSleepChancePercent = 15;
 
         /// <summary>自动睡着后，隔这么久（随机）自己醒来（毫秒）。</summary>
@@ -112,8 +116,11 @@ namespace DesktopPet
         Idle,
         /// <summary>眨眼：只在待机时插入播放一次，播完接着待机。</summary>
         Blink,
-        /// <summary>挥手 / 说话 / 开心跳跃 / 转圈：播一遍，播完回到待机。</summary>
+        /// <summary>挥手 / 说话 / 开心跳跃 / 转圈 / 左右张望 / 打哈欠 / 求抱抱：播一遍，播完回到待机。</summary>
         OneShot,
+        /// <summary>侧边探头：播一遍，播完回到待机。角色贴在画布右边缘、被边缘切掉一半，
+        /// 所以播放期间窗口贴着屏幕右边缘，播完回到原来的位置（见 PetAnimator 的 PeekStarted / PeekFinished）。</summary>
+        Peek,
         /// <summary>坐着睡觉：一直循环，左键点击后醒来回到待机。</summary>
         SleepLoop
     }
@@ -139,7 +146,7 @@ namespace DesktopPet
         }
     }
 
-    /// <summary>全部七组动作。数组顺序就是加载顺序：待机和眨眼启动时就要用，排在最前。</summary>
+    /// <summary>全部十一组动作。数组顺序就是加载顺序和右键菜单的顺序：待机和眨眼启动时就要用，排在最前。</summary>
     internal static class PetActions
     {
         public static readonly ActionDef Idle = new ActionDef("idle", "待机", null, PetSettings.IdleFrameIntervalMs, ActionBehavior.Idle);
@@ -148,9 +155,13 @@ namespace DesktopPet
         public static readonly ActionDef Talk = new ActionDef("talk", "说话", "说话", PetSettings.TalkFrameIntervalMs, ActionBehavior.OneShot);
         public static readonly ActionDef Jump = new ActionDef("jump", "开心跳跃", "开心跳跃", PetSettings.JumpFrameIntervalMs, ActionBehavior.OneShot);
         public static readonly ActionDef Turn = new ActionDef("turn", "转圈", "转圈", PetSettings.TurnFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Look = new ActionDef("look", "左右张望", "左右张望", PetSettings.LookFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Yawn = new ActionDef("yawn", "打哈欠", "打哈欠", PetSettings.YawnFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Hug = new ActionDef("hug", "求抱抱", "求抱抱", PetSettings.HugFrameIntervalMs, ActionBehavior.OneShot);
+        public static readonly ActionDef Peek = new ActionDef("peek", "侧边探头", "侧边探头", PetSettings.PeekFrameIntervalMs, ActionBehavior.Peek);
         public static readonly ActionDef Sleep = new ActionDef("sleep", "坐着睡觉", "坐着睡觉", PetSettings.SleepFrameIntervalMs, ActionBehavior.SleepLoop);
 
-        public static readonly ActionDef[] All = { Idle, Blink, Wave, Talk, Jump, Turn, Sleep };
+        public static readonly ActionDef[] All = { Idle, Blink, Wave, Talk, Jump, Turn, Look, Yawn, Hug, Peek, Sleep };
     }
 
     /// <summary>单张动作帧：缩放后的位图 + 用于逐像素点击判定的透明度遮罩。</summary>
@@ -209,19 +220,18 @@ namespace DesktopPet
 
         public int UniqueFrameCount { get { return _frameCache.Count; } }
 
-        /// <summary>列出一组动作的全部 PNG 文件，按文件名顺序。</summary>
-        public static List<string> ListFrameFiles(string framesRoot, ActionDef def)
+        /// <summary>列出一个动作文件夹里的全部 PNG 文件，按文件名顺序。</summary>
+        public static List<string> ListFrameFiles(string actionFolder)
         {
-            string folder = Path.Combine(framesRoot, def.FolderName);
-            if (!Directory.Exists(folder))
-                throw new DirectoryNotFoundException("找不到动作素材文件夹：\n" + folder);
+            if (!Directory.Exists(actionFolder))
+                throw new DirectoryNotFoundException("找不到动作素材文件夹：\n" + actionFolder);
 
-            List<string> files = Directory.GetFiles(folder, "*.png")
+            List<string> files = Directory.GetFiles(actionFolder, "*.png")
                 .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             if (files.Count == 0)
-                throw new FileNotFoundException("动作文件夹内没有 PNG 图片：\n" + folder);
+                throw new FileNotFoundException("动作文件夹内没有 PNG 图片：\n" + actionFolder);
 
             return files;
         }
@@ -489,22 +499,37 @@ namespace DesktopPet
     ///  - 待机一直循环。上一个眨眼（或任何一个动作）结束 8~15 秒（随机）后眨一次眼。时间到了就在当前
     ///    待机帧播完时开始（最多晚 160 毫秒）：屏幕上是站立姿势就直接闭眼，否则先回到站立姿势再闭眼。
     ///    眨眼只在待机里出现，不会打断别的动作。
-    ///  - 自动动作：上一个动作结束后 30~60 秒（随机），从挥手 / 说话 / 开心跳跃 / 转圈里随机挑一个播放，
-    ///    不会连续两次是同一个。播一遍，播完回到待机，并重新开始计时。
+    ///  - 自动动作：上一个动作结束后 10~30 秒（随机），从挥手 / 说话 / 开心跳跃 / 转圈 / 左右张望 / 打哈欠 /
+    ///    求抱抱 / 侧边探头里随机挑一个播放，不会连续两次是同一个。播一遍，播完回到待机，并重新开始计时。
     ///  - 自动睡觉：到了自动动作的时间点时，如果用户至少 2 分钟没有操作桌宠，有 15% 的概率改成坐着睡觉；
     ///    睡 15~30 秒（随机）后自己醒来回到待机，左键短点击也能立即唤醒。
     ///  - 用户按住角色（拖动或点击）或菜单开着的时候，不开始任何自动动作（Advance 的 allowAutomatic
     ///    为 false），也不自动醒来；拖动或菜单操作结束后，自动动作从那一刻重新计时。
-    ///  - 手动选的动作优先：说话 / 跳跃 / 转圈是菜单里选的，播放期间短点击不响应，免得把动作拦腰切断；
-    ///    自动播放的这三个动作期间短点击，则立即改成挥手。
-    ///  - 坐着睡觉（自动或手动）：左键短点击后醒来回到待机，这次点击不挥手。
+    ///  - 手动选的动作优先：说话 / 跳跃 / 转圈 / 左右张望 / 打哈欠 / 求抱抱 / 侧边探头是菜单里选的，
+    ///    播放期间短点击不响应，免得把动作拦腰切断；自动播放的这些动作期间短点击，则立即换一个点击动作。
+    ///  - 侧边探头：角色贴在画布右边缘，所以一开始就通知窗口（PeekStarted）贴到屏幕右边缘；
+    ///    无论因为什么结束（播完、被点、被顶替、被拖走）都先通知窗口（PeekFinished），再回到待机或播别的动作。
+    ///  - 坐着睡觉（自动或手动）：左键短点击后醒来回到待机，这次点击不播动作。
+    ///  - 左键短点击：从点击动作（挥手 / 说话 / 开心跳跃 / 转圈 / 左右张望 / 打哈欠 / 求抱抱，都是原地播一遍的）
+    ///    里随机挑一个播放，不和最近播过的那个相同。点击播出来的动作还没完又点一下，会立刻换成另一个。
     /// </summary>
     internal sealed class PetAnimator
     {
         private const long Never = long.MaxValue / 4;
 
-        /// <summary>自动动作只在这四个里挑。</summary>
-        private static readonly ActionDef[] AutoActionCandidates = { PetActions.Wave, PetActions.Talk, PetActions.Jump, PetActions.Turn };
+        /// <summary>自动动作只在这些里挑（素材还没加载好的会自动跳过）。</summary>
+        private static readonly ActionDef[] AutoActionCandidates =
+        {
+            PetActions.Wave, PetActions.Talk, PetActions.Jump, PetActions.Turn,
+            PetActions.Look, PetActions.Yawn, PetActions.Hug, PetActions.Peek
+        };
+
+        /// <summary>左键短点击只在这些里挑：都是原地播一遍的动作。侧边探头（会挪窗口）和坐着睡觉不算点击的反应。</summary>
+        private static readonly ActionDef[] ClickActionCandidates =
+        {
+            PetActions.Wave, PetActions.Talk, PetActions.Jump, PetActions.Turn,
+            PetActions.Look, PetActions.Yawn, PetActions.Hug
+        };
 
         private readonly IDictionary<string, ActionClip> _clips;
         private readonly Func<double> _random;
@@ -528,6 +553,9 @@ namespace DesktopPet
         /// <summary>当前这个“播一遍”的动作是自动播放的（不是用户选的）。</summary>
         private bool _autoStartedAction;
 
+        /// <summary>当前这个动作是左键点击播出来的（不是自动播放的，也不是菜单里选的）。</summary>
+        private bool _clickStartedAction;
+
         /// <summary>最近一次开始的动作（不管是怎么开始的），自动挑选时不再挑它。</summary>
         private string _lastActionKey;
 
@@ -536,6 +564,16 @@ namespace DesktopPet
 
         /// <summary>自动行为发生时触发，参数是说明文字（"auto\t动作标识" 或 "auto-wake"）。只用于诊断记录。</summary>
         public event Action<string> AutomaticTransition;
+
+        /// <summary>侧边探头开始时触发，在显示第 0 帧之前。窗口借这一刻记住自己的位置并贴到屏幕右边缘。</summary>
+        public event Action PeekStarted;
+
+        /// <summary>
+        /// 侧边探头不再继续时触发，参数是原因。窗口借这一刻回到原来的位置，然后才显示别的画面。
+        /// 原因：ended = 播完了；clicked = 被左键点击打断；replaced = 被菜单里选的别的动作顶替；
+        /// dragged = 被拖动打断（窗口不回原位）；reset = 用户选了「回到默认位置」（窗口不回原位）。
+        /// </summary>
+        public event Action<string> PeekFinished;
 
         /// <summary>只有待机和眨眼，没有自动动作。</summary>
         public PetAnimator(IDictionary<string, ActionClip> clips, Func<double> random, long blinkMinMs, long blinkMaxMs)
@@ -576,6 +614,9 @@ namespace DesktopPet
         /// <summary>正在自动睡着（会自己醒来）；菜单里选的睡觉不算。</summary>
         public bool IsAutoSleeping { get { return _autoSleeping; } }
 
+        /// <summary>正在侧边探头（不管是怎么开始的）。</summary>
+        public bool IsPeeking { get { return _clip != null && _clip.Def.Behavior == ActionBehavior.Peek; } }
+
         /// <summary>当前动作是自动播放的（不是用户选的）。</summary>
         public bool IsAutoAction { get { return _autoStartedAction || _autoSleeping; } }
 
@@ -590,6 +631,8 @@ namespace DesktopPet
         {
             _clip = RequireClip(PetActions.Idle);
             _index = 0;
+            _autoStartedAction = false;
+            _clickStartedAction = false;
             _lastUserActivityMs = nowMs;
             ScheduleNextBlink(nowMs);
             ScheduleNextAutoAction(nowMs);
@@ -643,6 +686,7 @@ namespace DesktopPet
                     PetFrame shown = CurrentFrame;
                     _clip = blink;
                     _autoStartedAction = false;
+                    _clickStartedAction = false;
                     // 屏幕上已经是站立姿势（和眨眼第 0 帧是同一张图）时，跳过第 0 帧直接开始闭眼；
                     // 否则先显示第 0 帧（站立姿势），再开始闭眼
                     _index = ReferenceEquals(shown, blink.Frames[0]) ? 1 : 0;
@@ -665,6 +709,20 @@ namespace DesktopPet
                     RaiseFrameChanged();
                     return;
                 }
+                ReturnToIdle(nowMs);
+                return;
+            }
+
+            // 侧边探头：和播一遍的动作一样，只是先通知窗口回去，再显示待机
+            if (def.Behavior == ActionBehavior.Peek)
+            {
+                if (_index + 1 < _clip.Frames.Count)
+                {
+                    _index++;
+                    RaiseFrameChanged();
+                    return;
+                }
+                RaisePeekFinished("ended");
                 ReturnToIdle(nowMs);
                 return;
             }
@@ -701,13 +759,7 @@ namespace DesktopPet
             }
             else
             {
-                List<ActionClip> candidates = new List<ActionClip>();
-                foreach (ActionDef def in AutoActionCandidates)
-                {
-                    ActionClip clip;
-                    if (def.Key != _lastActionKey && _clips.TryGetValue(def.Key, out clip) && clip.Frames.Count > 0)
-                        candidates.Add(clip);
-                }
+                List<ActionClip> candidates = SelectCandidates(AutoActionCandidates, _lastActionKey);
                 if (candidates.Count == 0)
                 {
                     // 能播的动作还没加载好：过一会儿再看
@@ -723,10 +775,13 @@ namespace DesktopPet
             _clip = choice;
             _index = 0;
             _autoStartedAction = !sleep;
+            _clickStartedAction = false;
             _autoSleeping = sleep;
             _lastActionKey = choice.Def.Key;
             if (sleep)
                 _autoWakeAtMs = nowMs + _autoWakeMinMs + (long)Math.Round(_random() * (_autoWakeMaxMs - _autoWakeMinMs));
+            if (choice.Def.Behavior == ActionBehavior.Peek)
+                RaisePeekStarted();
             RaiseAutomaticTransition("auto\t" + choice.Def.Key);
             RaiseFrameChanged();
             return true;
@@ -742,23 +797,58 @@ namespace DesktopPet
             ActionBehavior behavior = _clip.Def.Behavior;
             if (behavior == ActionBehavior.SleepLoop)
             {
-                // 醒来回到待机，这次点击不挥手
+                // 醒来回到待机，这次点击不播动作
                 ReturnToIdle(nowMs);
                 return true;
             }
 
-            if (behavior == ActionBehavior.OneShot && _clip.Def != PetActions.Wave && !_autoStartedAction)
-                return false;       // 用户自己选的动作，不拦腰切断
-
-            ActionClip wave;
-            if (!_clips.TryGetValue(PetActions.Wave.Key, out wave) || wave.Frames.Count == 0)
+            // 菜单里选的动作不拦腰切断。自动播放的、和上一次点击播出来的，都可以被新的点击换掉
+            bool chosenByHand = !_autoStartedAction && !_clickStartedAction;
+            if (chosenByHand && behavior != ActionBehavior.Idle && behavior != ActionBehavior.Blink)
                 return false;
 
-            StartClip(wave);
+            ActionClip choice = PickClickAction();
+            if (choice == null)
+                return false;       // 能对点击做出反应的动作还没加载好
+
+            if (behavior == ActionBehavior.Peek)
+                RaisePeekFinished("clicked");     // 自动探头被点：窗口先回原位，再在那儿播动作
+            StartClip(choice, true);
             return true;
         }
 
-        /// <summary>从菜单选择一个动作（说话 / 开心跳跃 / 转圈 / 坐着睡觉）。</summary>
+        /// <summary>
+        /// 给左键点击挑一个动作：在点击动作里随机挑一个已经加载好的，不挑最近刚播过的那个。
+        /// 一个都挑不出时（素材还没加载好，或者只有刚播过的那个）就退一步，在点击动作里挑第一个能播的。
+        /// </summary>
+        private ActionClip PickClickAction()
+        {
+            List<ActionClip> candidates = SelectCandidates(ClickActionCandidates, _lastActionKey);
+            if (candidates.Count == 0)
+                candidates = SelectCandidates(ClickActionCandidates, null);
+            if (candidates.Count == 0)
+                return null;
+
+            int pick = (int)Math.Floor(_random() * candidates.Count);
+            if (pick >= candidates.Count)
+                pick = candidates.Count - 1;
+            return candidates[pick];
+        }
+
+        /// <summary>候选动作里已经加载好的那些；exceptKey 不为 null 时去掉它。</summary>
+        private List<ActionClip> SelectCandidates(ActionDef[] defs, string exceptKey)
+        {
+            var candidates = new List<ActionClip>();
+            foreach (ActionDef def in defs)
+            {
+                ActionClip clip;
+                if (def.Key != exceptKey && _clips.TryGetValue(def.Key, out clip) && clip.Frames.Count > 0)
+                    candidates.Add(clip);
+            }
+            return candidates;
+        }
+
+        /// <summary>从菜单选择一个动作（说话 / 开心跳跃 / 转圈 / 左右张望 / 打哈欠 / 求抱抱 / 侧边探头 / 坐着睡觉）。</summary>
         public bool PlayAction(string key, long nowMs)
         {
             ActionClip clip;
@@ -767,6 +857,8 @@ namespace DesktopPet
                 return false;
 
             NoteUserActivity(nowMs);
+            if (IsPeeking && clip.Def.Behavior != ActionBehavior.Peek)
+                RaisePeekFinished("replaced");    // 先回到原位，再播新选的动作
             StartClip(clip);
             return true;
         }
@@ -783,15 +875,18 @@ namespace DesktopPet
             ScheduleNextAutoAction(nowMs);
         }
 
-        /// <summary>开始一个动作的第 0 帧。手动开始的动作都不是自动的。</summary>
-        private void StartClip(ActionClip clip)
+        /// <summary>开始一个动作的第 0 帧。菜单里选的不是自动的；左键点击播出来的另外记一笔，好让它也能被下一次点击换掉。</summary>
+        private void StartClip(ActionClip clip, bool byClick = false)
         {
             _clip = clip;
             _index = 0;
             _autoStartedAction = false;
+            _clickStartedAction = byClick;
             _autoSleeping = false;      // 菜单里选的睡觉没有自动醒来
             _autoWakeAtMs = Never;
             _lastActionKey = clip.Def.Key;
+            if (clip.Def.Behavior == ActionBehavior.Peek)
+                RaisePeekStarted();
             RaiseFrameChanged();
         }
 
@@ -801,11 +896,35 @@ namespace DesktopPet
             _clip = RequireClip(PetActions.Idle);
             _index = 0;
             _autoStartedAction = false;
+            _clickStartedAction = false;
             _autoSleeping = false;
             _autoWakeAtMs = Never;
             ScheduleNextBlink(nowMs);
             ScheduleNextAutoAction(nowMs);
             RaiseFrameChanged();
+        }
+
+        /// <summary>让进行中的侧边探头立刻结束并回到待机（拖动、「回到默认位置」时用）。没在探头时什么都不做。</summary>
+        public void AbandonPeek(long nowMs, string reason)
+        {
+            if (!IsPeeking)
+                return;
+            RaisePeekFinished(reason);
+            ReturnToIdle(nowMs);
+        }
+
+        private void RaisePeekStarted()
+        {
+            Action handler = PeekStarted;
+            if (handler != null)
+                handler();
+        }
+
+        private void RaisePeekFinished(string reason)
+        {
+            Action<string> handler = PeekFinished;
+            if (handler != null)
+                handler(reason);
         }
 
         private void ScheduleNextBlink(long nowMs)
@@ -853,6 +972,7 @@ namespace DesktopPet
     ///     由 actions.txt 写明每个动作按什么顺序引用哪些图（重复的帧不重复存）；
     ///  2. 散图文件夹：原来的「透明PNG动作帧」文件夹，每组动作一个子文件夹，
     ///     按文件名顺序播放（程序会自动识别内容相同的图片，只加载一份）。
+    ///     后来加的动作包只要也有一个「透明PNG动作帧」文件夹、放在素材目录或它的子文件夹里，同样认。
     /// </summary>
     internal static class PetAssets
     {
@@ -882,8 +1002,7 @@ namespace DesktopPet
 
             foreach (string dir in candidates)
             {
-                string loose = Path.Combine(dir, LooseFolderName);
-                if (PetActions.All.All(def => Directory.Exists(Path.Combine(loose, def.FolderName))))
+                if (PetActions.All.All(def => FindLooseFolder(dir, def) != null))
                 {
                     usePackage = false;
                     return dir;
@@ -892,6 +1011,79 @@ namespace DesktopPet
 
             usePackage = false;
             return null;
+        }
+
+        /// <summary>
+        /// 散图模式下某组动作的文件夹。先看素材目录里的「透明PNG动作帧」下面有没有；没有的话，再看素材目录
+        /// 里其它文件夹下面的「透明PNG动作帧」（后来加的动作包，放在素材目录或它的子文件夹里都认）。
+        /// 都没有返回 null。
+        /// </summary>
+        public static string FindLooseFolder(string assetsRoot, ActionDef def)
+        {
+            foreach (string root in EnumerateLooseRoots(assetsRoot))
+            {
+                string folder = Path.Combine(root, def.FolderName);
+                if (Directory.Exists(folder))
+                    return folder;
+            }
+            return null;
+        }
+
+        /// <summary>散图模式下，一组动作的全部 PNG 文件（按文件名顺序）。找不到这组动作时抛出异常，由启动代码提示用户。</summary>
+        public static List<string> ListLooseFrameFiles(string assetsRoot, ActionDef def)
+        {
+            string folder = FindLooseFolder(assetsRoot, def);
+            if (folder == null)
+                throw new DirectoryNotFoundException(
+                    "找不到动作「" + def.FolderName + "」的素材文件夹（应放在一个「" + LooseFolderName + "」文件夹下面）");
+            return PetAssetLoader.ListFrameFiles(folder);
+        }
+
+        /// <summary>素材目录里所有「透明PNG动作帧」文件夹：素材目录自己的排最前，然后是各层子文件夹里的。</summary>
+        private static IEnumerable<string> EnumerateLooseRoots(string assetsRoot)
+        {
+            string own = Path.Combine(assetsRoot, LooseFolderName);
+            if (Directory.Exists(own))
+                yield return own;
+
+            foreach (string sub in SortedSubdirectories(assetsRoot))
+            {
+                foreach (string candidate in EnumeratePacksUnder(sub, 2))
+                    yield return candidate;
+            }
+        }
+
+        /// <summary>dir 自己和它下面 depth 层子文件夹里的「透明PNG动作帧」。</summary>
+        private static IEnumerable<string> EnumeratePacksUnder(string dir, int depth)
+        {
+            string candidate = Path.Combine(dir, LooseFolderName);
+            if (Directory.Exists(candidate))
+                yield return candidate;
+            if (depth <= 1)
+                yield break;
+            foreach (string sub in SortedSubdirectories(dir))
+            {
+                foreach (string deeper in EnumeratePacksUnder(sub, depth - 1))
+                    yield return deeper;
+            }
+        }
+
+        private static List<string> SortedSubdirectories(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir))
+                    return new List<string>();
+                return Directory.GetDirectories(dir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (IOException)
+            {
+                return new List<string>();
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new List<string>();
+            }
         }
 
         /// <summary>
@@ -915,9 +1107,9 @@ namespace DesktopPet
                     foreach (ActionDef def in PetActions.All)
                     {
                         List<string> names;
-                        if (!manifest.TryGetValue(def.Key, out names))
-                            throw new FileNotFoundException(
-                                "素材包的动作清单里没有「" + def.FolderName + "」这一组。");
+                            if (!manifest.TryGetValue(def.Key, out names))
+                                throw new FileNotFoundException(
+                                    "素材包的动作清单里没有「" + def.FolderName + "」这一组。\n这份素材包可能是旧版的，请换用和这个程序配套的素材包。");
 
                         var loaders = new List<Func<PetFrame>>(names.Count);
                         foreach (string name in names)
@@ -934,11 +1126,10 @@ namespace DesktopPet
             }
             else
             {
-                string loose = Path.Combine(assetsRoot, LooseFolderName);
                 foreach (ActionDef def in PetActions.All)
                 {
                     var loaders = new List<Func<PetFrame>>();
-                    foreach (string path in PetAssetLoader.ListFrameFiles(loose, def))
+                    foreach (string path in ListLooseFrameFiles(assetsRoot, def))
                     {
                         string filePath = path;
                         loaders.Add(() => loader.LoadFile(filePath));
@@ -1297,6 +1488,12 @@ namespace DesktopPet
         /// <summary>此刻打开着的菜单数量（右键菜单、托盘菜单）。菜单开着的时候不开始自动动作。</summary>
         private int _openMenus;
 
+        // 侧边探头期间：记住探头前的位置，播完回去
+        private bool _peekActive;
+        private double _peekSavedLeft, _peekSavedTop;
+        private bool _peekFeetReady;
+        private double _peekFeetBottom;
+
         private WinForms.NotifyIcon _trayIcon;
         private IntPtr _trayIconHandle = IntPtr.Zero;
 
@@ -1334,7 +1531,7 @@ namespace DesktopPet
 
             Content = _spriteView;
 
-            // 列出七组动作的帧；待机和眨眼启动时马上要用，先同步加载
+            // 列出各组动作的帧；待机和眨眼启动时马上要用，先同步加载
             PetTrace.Log("assets\t" + (usePackage ? "package" : "loose") + "\t" + assetsRoot);
             _frameLoaders = PetAssets.BuildFrameLoaders(assetsRoot, usePackage, _loader);
             LoadClipNow(PetActions.Idle);
@@ -1347,6 +1544,8 @@ namespace DesktopPet
                 PetSettings.AutoSleepMinDurationMs, PetSettings.AutoSleepMaxDurationMs);
             _animator.FrameChanged += OnAnimatorFrameChanged;
             _animator.AutomaticTransition += PetTrace.Log;
+            _animator.PeekStarted += OnPeekStarted;
+            _animator.PeekFinished += OnPeekFinished;
 
             ComputeContentMargin();
             _contextMenu = BuildContextMenu();
@@ -1561,6 +1760,9 @@ namespace DesktopPet
                         double left, top;
                         if (_tracker.Move(ClientToScreenDip(LowWord(lParam), HighWord(lParam)), out left, out top))
                         {
+                            // 探头时开始拖动：探头到此为止（窗口不回原位），角色在这儿恢复站立、跟着鼠标走
+                            if (_peekActive)
+                                DriveFrame(() => { _animator.AbandonPeek(PetClock.NowMs, "dragged"); return true; });
                             ClampCharacterInto(_dragBounds, ref left, ref top);
                             Left = left;
                             Top = top;
@@ -1592,7 +1794,7 @@ namespace DesktopPet
                         {
                             bool wasSleeping = _animator.IsSleeping;
                             bool reacted = DriveFrame(() => _animator.HandleShortClick(PetClock.NowMs));
-                            PetTrace.Log(reacted ? (wasSleeping ? "click\twake" : "click\twave") : "click\tignored\t" + _animator.CurrentClip.Def.Key);
+                            PetTrace.Log(reacted ? (wasSleeping ? "click\twake" : "click\t" + _animator.CurrentClip.Def.Key) : "click\tignored\t" + _animator.CurrentClip.Def.Key);
                         }
                         break;
                     }
@@ -1760,11 +1962,10 @@ namespace DesktopPet
             if (top > maxTop) top = maxTop;
         }
 
-        /// <summary>若角色没有完整落在所在屏幕的工作区内，就收回去。
-        /// 工作区每次都向系统现查（不经过会过期的缓存）：任务栏显隐、分辩率变化、锁屏再解锁之后，
-        /// 拿到的也是此刻的真实值。多块屏幕时取与窗口重叠最多（都不重叠时离得最近）的那块。</summary>
-        private void EnsureInsideNearestWorkArea()
+        /// <summary>与窗口重叠最多（都不重叠时离得最近）的那块屏幕的工作区（DIP）。查不到时返回 false。</summary>
+        private bool TryGetNearestWorkArea(out Rect workArea)
         {
+            workArea = new Rect();
             double sx, sy;
             GetDpiScale(out sx, out sy);
 
@@ -1772,10 +1973,22 @@ namespace DesktopPet
             monitorInfo.cbSize = Marshal.SizeOf(typeof(NativeMonitorInfo));
             IntPtr monitor = MonitorFromWindow(new WindowInteropHelper(this).Handle, MONITOR_DEFAULTTONEAREST);
             if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref monitorInfo))
-                return;
+                return false;
 
             NativeRect work = monitorInfo.rcWork;
-            Rect workArea = ToDipRect(new Drawing.Rectangle(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top), sx, sy);
+            workArea = ToDipRect(new Drawing.Rectangle(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top), sx, sy);
+            return true;
+        }
+
+        /// <summary>若角色没有完整落在所在屏幕的工作区内，就收回去。
+        /// 工作区每次都向系统现查（不经过会过期的缓存）：任务栏显隐、分辩率变化、锁屏再解锁之后，
+        /// 拿到的也是此刻的真实值。多块屏幕时取与窗口重叠最多（都不重叠时离得最近）的那块。</summary>
+        private void EnsureInsideNearestWorkArea()
+        {
+            Rect workArea;
+            if (!TryGetNearestWorkArea(out workArea))
+                return;
+
             double left = Left, top = Top;
             ClampCharacterInto(workArea, ref left, ref top);
             if (left != Left || top != Top)
@@ -1788,6 +2001,10 @@ namespace DesktopPet
         /// <summary>默认位置：主屏幕右下角，角色“站在”任务栏上方。</summary>
         private void ResetToDefaultPosition()
         {
+            // 探头时选了「回到默认位置」：探头到此为止（不回原位），直接去右下角
+            if (_peekActive)
+                DriveFrame(() => { _animator.AbandonPeek(PetClock.NowMs, "reset"); return true; });
+
             Rect workArea = SystemParameters.WorkArea;
             const double RightGap = 24.0;
             double left = workArea.Right - Width + _contentMargin.Right - RightGap;
@@ -1795,6 +2012,92 @@ namespace DesktopPet
             ClampCharacterInto(workArea, ref left, ref top);
             Left = left;
             Top = top;
+        }
+
+        // ---------------- 侧边探头：窗口贴到屏幕右边缘，播完回来 ----------------
+        //
+        // 探头素材里角色贴在画布最右边、被画布边缘切掉一半，所以必须让画布右边缘就是屏幕右边缘，
+        // 看起来才像从屏幕外面探进来。开始时记住位置并把窗口挪过去，结束时挪回来。
+
+        /// <summary>探头素材里角色最低的一点离窗口顶部多远（DIP），用来保证探头时脚不被任务栏挡住。</summary>
+        private void EnsurePeekFeetKnown()
+        {
+            if (_peekFeetReady)
+                return;
+            ActionClip peek;
+            if (!_clips.TryGetValue(PetActions.Peek.Key, out peek))
+                return;
+
+            Int32Rect bounds = PetAssetLoader.GetContentBounds(peek.Frames);
+            PetFrame frame = peek.Frames[0];
+            if (bounds.Width <= 0 || bounds.Height <= 0 || frame.MaskHeight <= 0)
+                return;
+            _peekFeetBottom = (bounds.Y + bounds.Height) * Height / frame.MaskHeight;
+            _peekFeetReady = true;
+        }
+
+        /// <summary>探头开始：记住现在的位置，把画布右边缘贴到这块屏幕的右边缘（任务栏竖在右边时贴到任务栏左边）。</summary>
+        private void OnPeekStarted()
+        {
+            if (_peekActive)
+                return;         // 已经在探头（菜单里又选了一次）：位置记录和窗口都不动，只是从头重播
+
+            // 极少见：用户正按着角色时探头开始。窗口马上要挪走，这次按压作废
+            if (_tracker.IsPressed)
+                DropPress();
+
+            _peekActive = true;
+            _peekSavedLeft = Left;
+            _peekSavedTop = Top;
+            EnsurePeekFeetKnown();
+
+            Rect workArea;
+            if (!TryGetNearestWorkArea(out workArea))
+                return;
+
+            double left = workArea.Right - Width;
+            double top = Top;
+            if (_peekFeetReady)
+            {
+                // 探头画面里角色比站立时低。脚会伸到任务栏下面时，临时抬高一点
+                double lowest = workArea.Bottom - _peekFeetBottom;
+                if (top > lowest)
+                    top = lowest;
+            }
+            PetTrace.Log("peek\tbegin\t" + Left + "\t" + Top + "\t-> " + left + "\t" + top);
+            Left = left;
+            Top = top;
+        }
+
+        /// <summary>探头结束：回到探头前的位置。被拖走、被送去默认位置时不回。</summary>
+        private void OnPeekFinished(string reason)
+        {
+            if (!_peekActive)
+                return;
+            _peekActive = false;
+            PetTrace.Log("peek\t" + reason + "\t" + Left + "\t" + Top);
+
+            if (reason == "dragged" || reason == "reset")
+                return;
+
+            Left = _peekSavedLeft;
+            Top = _peekSavedTop;
+            // 探头期间屏幕大小或任务栏位置可能变了：回去以后再确认一次在屏幕里
+            EnsureInsideNearestWorkArea();
+            PetTrace.Log("peek\trestored\t" + Left + "\t" + Top);
+
+            // 用户按住角色不放时探头播完了：窗口已经挪回去，这次按压作废，免得松手时误判成点击或拖动
+            if (_tracker.IsPressed)
+                DropPress();
+        }
+
+        /// <summary>作废当前这次按压：不触发点击，也不算拖动。</summary>
+        private void DropPress()
+        {
+            _tracker.Cancel();
+            EndPointerVisuals();
+            ReleaseCapture();
+            _animator.NoteInteractionEnded(PetClock.NowMs);
         }
 
         // ---------------- 右键菜单与托盘 ----------------
@@ -1937,7 +2240,8 @@ namespace DesktopPet
                     MessageBox.Show(
                         "未找到桌宠素材。\n\n"
                         + "请把素材包「" + PetAssets.PackageFileName + "」放在「桌宠程序」文件夹旁边；\n"
-                        + "或者放一个「" + PetAssets.LooseFolderName + "」文件夹，里面包含这几组动作的子文件夹："
+                        + "或者放一个「" + PetAssets.LooseFolderName + "」文件夹，里面包含这几组动作的子文件夹"
+                        + "（后来加的动作包放在别的文件夹里也行，只要它里面也有一个「" + PetAssets.LooseFolderName + "」）："
                         + PetActions.All.Select(d => d.FolderName).Aggregate((a, b) => a + "、" + b)
                         + "。",
                         "找不到桌宠素材", MessageBoxButton.OK, MessageBoxImage.Error);
