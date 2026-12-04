@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -27,9 +28,13 @@ namespace DesktopPet
     /// </summary>
     internal static class PetSettings
     {
-        /// <summary>窗口显示尺寸（逻辑像素 DIP，保持 1199:1312 原图比例；角色本体约 190x258）。</summary>
+        /// <summary>窗口显示尺寸：100% 这一档的大小（逻辑像素 DIP，保持 1199:1312 原图比例；角色本体约 190x258）。
+        /// 平时调大小用右键菜单「大小」；改这里改的是 100% 的基准。</summary>
         public const double DisplayWidth = 300.0;
         public const double DisplayHeight = 328.0;
+
+        /// <summary>右键菜单「大小」里的档位（百分比）。100 就是上面的基准尺寸。</summary>
+        public static readonly int[] SizePercentOptions = { 50, 70, 100, 125, 150 };
 
         /// <summary>渲染缓存宽度。约为窗口的 2 倍分辨率，高分屏下依然清晰。</summary>
         public const int RenderCacheWidth = 640;
@@ -1230,6 +1235,141 @@ namespace DesktopPet
         }
     }
 
+    /// <summary>
+    /// 大小换档的纯计算（不碰窗口）：各档的窗口尺寸、脚底中心、贴边、换档后的位置。单位都是 DIP。
+    /// 单独成类，是为了能在不创建窗口的测试里逐项验证。
+    /// </summary>
+    internal static class PetSizing
+    {
+        /// <summary>某一档的窗口尺寸：宽和高乘同一个系数，各自四舍五入到整像素（误差不到 1 像素，看不出拉伸）。</summary>
+        public static Size WindowSizeFor(int percent)
+        {
+            double factor = percent / 100.0;
+            return new Size(Math.Round(PetSettings.DisplayWidth * factor), Math.Round(PetSettings.DisplayHeight * factor));
+        }
+
+        /// <summary>是不是「大小」菜单里的档位。</summary>
+        public static bool IsSizeOption(int percent)
+        {
+            return Array.IndexOf(PetSettings.SizePercentOptions, percent) >= 0;
+        }
+
+        /// <summary>角色站立时，脚底中心相对窗口左上角的位置。contentMargin 是站立轮廓到窗口四边的留白。</summary>
+        public static Point FeetCentre(Thickness contentMargin, Size window)
+        {
+            return new Point(
+                contentMargin.Left + (window.Width - contentMargin.Left - contentMargin.Right) / 2.0,
+                window.Height - contentMargin.Bottom);
+        }
+
+        /// <summary>让角色站立时的可见部分完整落在 bounds 内。</summary>
+        public static void ClampInto(Rect bounds, Thickness contentMargin, Size window, ref double left, ref double top)
+        {
+            double minLeft = bounds.Left - contentMargin.Left;
+            double maxLeft = bounds.Right - window.Width + contentMargin.Right;
+            double minTop = bounds.Top - contentMargin.Top;
+            double maxTop = bounds.Bottom - window.Height + contentMargin.Bottom;
+
+            if (left < minLeft) left = minLeft;
+            if (left > maxLeft) left = maxLeft;
+            if (top < minTop) top = minTop;
+            if (top > maxTop) top = maxTop;
+        }
+
+        /// <summary>
+        /// 换档后的窗口位置：让脚底中心还停在 feetScreen（屏幕坐标），再收进 bounds。返回新窗口左上角的位置。
+        /// </summary>
+        public static Point PositionKeepingFeet(Point feetScreen, Thickness contentMargin, Size window, Rect bounds)
+        {
+            Point feet = FeetCentre(contentMargin, window);
+            double left = feetScreen.X - feet.X;
+            double top = feetScreen.Y - feet.Y;
+            ClampInto(bounds, contentMargin, window, ref left, ref top);
+            return new Point(left, top);
+        }
+    }
+
+    /// <summary>
+    /// 记住用户的选择（目前只有「大小」）。存在当前用户的 LocalApplicationData\DesktopPet\settings.txt 里，
+    /// 不放在程序文件夹：程序文件夹可能只读，也会被整个拷给别人。文件只有一行，例如「size=70」。
+    /// 文件不存在、内容读不懂、或不是菜单里的档位，都按 100% 处理；写不进去也不影响这次使用。
+    /// 环境变量 DESKTOPPET_SETTINGS 可以指定另一个文件（测试时用它，免得动到用户真正的选择）。
+    /// </summary>
+    internal static class PetUserSettings
+    {
+        private const string EnvironmentOverride = "DESKTOPPET_SETTINGS";
+        private const string FolderName = "DesktopPet";
+        private const string FileName = "settings.txt";
+
+        /// <summary>设置文件的完整路径。</summary>
+        public static string FilePath
+        {
+            get
+            {
+                string overridden = Environment.GetEnvironmentVariable(EnvironmentOverride);
+                if (!string.IsNullOrEmpty(overridden))
+                    return overridden;
+                return Path.Combine(
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), FolderName),
+                    FileName);
+            }
+        }
+
+        /// <summary>上次选的档位；没有记录或记录无效时为 100。</summary>
+        public static int LoadSizePercent()
+        {
+            try
+            {
+                string path = FilePath;
+                if (File.Exists(path))
+                    return ParseSizePercent(File.ReadAllText(path, Encoding.UTF8));
+            }
+            catch (Exception)
+            {
+                // 读不了就当没设置过
+            }
+            return 100;
+        }
+
+        /// <summary>从设置文件的内容里读档位：每行「名字=值」，只认 size；# 或 ; 开头的行是注释。</summary>
+        public static int ParseSizePercent(string text)
+        {
+            if (text == null)
+                return 100;
+            foreach (string raw in text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line[0] == '#' || line[0] == ';')
+                    continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0 || !string.Equals(line.Substring(0, eq).Trim(), "size", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int percent;
+                if (int.TryParse(line.Substring(eq + 1).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out percent)
+                    && PetSizing.IsSizeOption(percent))
+                    return percent;
+            }
+            return 100;
+        }
+
+        /// <summary>记住档位。失败时静默：下次启动回到 100%，这次使用不受影响。</summary>
+        public static void SaveSizePercent(int percent)
+        {
+            try
+            {
+                string path = FilePath;
+                string folder = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(folder))
+                    Directory.CreateDirectory(folder);
+                File.WriteAllText(path, "size=" + percent + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch (Exception)
+            {
+                // 存不下就算了
+            }
+        }
+    }
+
     /// <summary>逐像素透明显示控件：只有角色不透明像素响应鼠标，透明背景直接穿透。</summary>
     internal sealed class PetSpriteView : FrameworkElement
     {
@@ -1468,6 +1608,10 @@ namespace DesktopPet
         private readonly Dictionary<string, List<PetFrame>> _loadingFrames = new Dictionary<string, List<PetFrame>>();
         private readonly Dictionary<string, MenuItem> _actionMenuItems = new Dictionary<string, MenuItem>();
         private readonly Dictionary<string, WinForms.ToolStripMenuItem> _trayActionItems = new Dictionary<string, WinForms.ToolStripMenuItem>();
+        // 「大小」子菜单里的五个档位项（右键菜单 / 托盘菜单），换档时更新勾选。_sizePercent 是当前档位，100 = 基准尺寸
+        private readonly List<MenuItem> _sizeMenuItems = new List<MenuItem>();
+        private readonly List<WinForms.ToolStripMenuItem> _traySizeItems = new List<WinForms.ToolStripMenuItem>();
+        private int _sizePercent;
         private readonly Queue<KeyValuePair<ActionDef, Func<PetFrame>>> _loadQueue = new Queue<KeyValuePair<ActionDef, Func<PetFrame>>>();
         private readonly Random _random = new Random();
 
@@ -1494,6 +1638,11 @@ namespace DesktopPet
         private bool _peekFeetReady;
         private double _peekFeetBottom;
 
+        // 换档时固定住的脚底中心（屏幕 DIP）和换档后窗口的位置：窗口没被挪动时，再换档沿用同一个点，位置不会漂
+        private bool _sizeFeetKnown;
+        private Point _sizeFeetScreen;
+        private double _sizeAnchorLeft, _sizeAnchorTop;
+
         private WinForms.NotifyIcon _trayIcon;
         private IntPtr _trayIconHandle = IntPtr.Zero;
 
@@ -1517,8 +1666,11 @@ namespace DesktopPet
         public PetWindow(string assetsRoot, bool usePackage)
         {
             Title = "桌面宠物";
-            Width = PetSettings.DisplayWidth;
-            Height = PetSettings.DisplayHeight;
+            // 先读上次选的档位，再定窗口尺寸：后面的角色留白、菜单、默认位置都按这个尺寸算
+            _sizePercent = PetUserSettings.LoadSizePercent();
+            Size startSize = PetSizing.WindowSizeFor(_sizePercent);
+            Width = startSize.Width;
+            Height = startSize.Height;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -1564,6 +1716,7 @@ namespace DesktopPet
             Closing += OnWindowClosing;
 
             ResetToDefaultPosition();
+            PetTrace.Log("size\t" + _sizePercent + "\t" + (int)Width + "x" + (int)Height + "\tstartup\t" + Left + "\t" + Top);
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -1641,6 +1794,7 @@ namespace DesktopPet
             }
         }
 
+        /// <summary>角色站立时，不透明内容相对窗口四边的留白（DIP）。窗口尺寸变了（换档）之后必须重算。</summary>
         private void ComputeContentMargin()
         {
             ActionClip idle = _clips[PetActions.Idle.Key];
@@ -1951,15 +2105,7 @@ namespace DesktopPet
         /// <summary>让角色站立时的可见部分完整落在 bounds 内。</summary>
         private void ClampCharacterInto(Rect bounds, ref double left, ref double top)
         {
-            double minLeft = bounds.Left - _contentMargin.Left;
-            double maxLeft = bounds.Right - Width + _contentMargin.Right;
-            double minTop = bounds.Top - _contentMargin.Top;
-            double maxTop = bounds.Bottom - Height + _contentMargin.Bottom;
-
-            if (left < minLeft) left = minLeft;
-            if (left > maxLeft) left = maxLeft;
-            if (top < minTop) top = minTop;
-            if (top > maxTop) top = maxTop;
+            PetSizing.ClampInto(bounds, _contentMargin, new Size(Width, Height), ref left, ref top);
         }
 
         /// <summary>与窗口重叠最多（都不重叠时离得最近）的那块屏幕的工作区（DIP）。查不到时返回 false。</summary>
@@ -2122,6 +2268,18 @@ namespace DesktopPet
 
             menu.Items.Add(new Separator());
 
+            // 「大小」子菜单：五档，当前档打勾。点已打勾的那一项不会取消勾选（处理函数会把勾补回去）
+            var sizeMenu = new MenuItem { Header = "大小" };
+            foreach (int option in PetSettings.SizePercentOptions)
+            {
+                int percent = option;
+                var sizeItem = new MenuItem { Header = percent + "%", IsCheckable = true, Tag = percent };
+                sizeItem.Click += (s, e) => SetSizePercent(percent);
+                sizeMenu.Items.Add(sizeItem);
+                _sizeMenuItems.Add(sizeItem);
+            }
+            menu.Items.Add(sizeMenu);
+
             var resetItem = new MenuItem { Header = "回到默认位置（右下角）" };
             resetItem.Click += (s, e) => ResetToDefaultPosition();
             var exitItem = new MenuItem { Header = "退出桌宠" };
@@ -2130,7 +2288,84 @@ namespace DesktopPet
             menu.Items.Add(resetItem);
             menu.Items.Add(new Separator());
             menu.Items.Add(exitItem);
+            UpdateSizeMenuChecks();
             return menu;
+        }
+
+        // ---------------- 大小 ----------------
+
+        /// <summary>
+        /// 换到另一档大小（percent 须是 PetSettings.SizePercentOptions 里的一项）。
+        /// 宽和高乘同一个系数；角色站立时的脚底中心留在原地，放不下就收进屏幕；然后记住这次的选择。
+        /// </summary>
+        private void SetSizePercent(int percent)
+        {
+            if (!PetSizing.IsSizeOption(percent))
+                return;
+
+            if (percent != _sizePercent)
+            {
+                // 正在探头时窗口贴在屏幕右边：先让它回原位，再在原位换大小
+                if (_peekActive)
+                    DriveFrame(() => { _animator.AbandonPeek(PetClock.NowMs, "replaced"); return true; });
+                // 用户正按着角色：窗口马上要变大小，这次按压作废
+                if (_tracker.IsPressed)
+                    DropPress();
+
+                // 旧尺寸下的脚底中心（屏幕坐标）。窗口位置只能落在整像素上：连续换档时如果每一步都从取整后的位置重算，
+                // 误差会一点点累积（来回换几次就偏 1 像素）。窗口没被挪动过，就沿用上次固定住的脚底中心，换来换去都在原位。
+                Point oldFeet = PetSizing.FeetCentre(_contentMargin, new Size(Width, Height));
+                Point feetScreen;
+                if (_sizeFeetKnown && Left == _sizeAnchorLeft && Top == _sizeAnchorTop)
+                {
+                    feetScreen = _sizeFeetScreen;
+                }
+                else
+                {
+                    feetScreen = new Point(Left + oldFeet.X, Top + oldFeet.Y);
+                }
+
+                _sizePercent = percent;
+                Size newSize = PetSizing.WindowSizeFor(percent);
+                Width = newSize.Width;
+                Height = newSize.Height;
+                UpdateLayout();             // 让点击判定马上用上新尺寸，不等下一次布局
+                ComputeContentMargin();     // 留白是按窗口尺寸算的，必须重算
+                _peekFeetReady = false;     // 探头时“脚底离窗口顶部多远”同理，下次用到时重算
+
+                // 收进现在这块屏幕的工作区（和拖动松手后用的是同一个规则）
+                Rect bounds = SystemParameters.WorkArea;
+                Rect workArea;
+                if (TryGetNearestWorkArea(out workArea))
+                    bounds = workArea;
+                Point position = PetSizing.PositionKeepingFeet(feetScreen, _contentMargin, newSize, bounds);
+                Left = position.X;
+                Top = position.Y;
+
+                // 记下这次实际固定住的脚底中心（贴边时可能被推过）和窗口落点，下一次换档沿用
+                Point newFeet = PetSizing.FeetCentre(_contentMargin, newSize);
+                _sizeFeetScreen = new Point(position.X + newFeet.X, position.Y + newFeet.Y);
+                _sizeFeetKnown = true;
+                _sizeAnchorLeft = Left;
+                _sizeAnchorTop = Top;
+            }
+
+            UpdateSizeMenuChecks();
+            PetUserSettings.SaveSizePercent(percent);
+            PetTrace.Log("size\t" + percent + "\t" + (int)Width + "x" + (int)Height + "\t" + Left + "\t" + Top);
+        }
+
+        /// <summary>「大小」子菜单（右键菜单和托盘菜单）里，只有当前档打勾。</summary>
+        private void UpdateSizeMenuChecks()
+        {
+            foreach (MenuItem item in _sizeMenuItems)
+            {
+                bool current = (int)item.Tag == _sizePercent;
+                if (item.IsChecked != current)
+                    item.IsChecked = current;
+            }
+            foreach (WinForms.ToolStripMenuItem item in _traySizeItems)
+                item.Checked = (int)item.Tag == _sizePercent;
         }
 
         private void PlayMenuAction(ActionDef def)
@@ -2197,6 +2432,17 @@ namespace DesktopPet
             }
 
             trayMenu.Items.Add(new WinForms.ToolStripSeparator());
+            var traySizeMenu = new WinForms.ToolStripMenuItem("大小");
+            foreach (int option in PetSettings.SizePercentOptions)
+            {
+                int percent = option;
+                var sizeItem = new WinForms.ToolStripMenuItem(percent + "%") { Tag = percent };
+                sizeItem.Click += (s, e) => SetSizePercent(percent);
+                traySizeMenu.DropDownItems.Add(sizeItem);
+                _traySizeItems.Add(sizeItem);
+            }
+            trayMenu.Items.Add(traySizeMenu);
+
             var resetItem = new WinForms.ToolStripMenuItem("回到默认位置（右下角）");
             resetItem.Click += (s, e) => ResetToDefaultPosition();
             var exitItem = new WinForms.ToolStripMenuItem("退出桌宠");
@@ -2208,6 +2454,7 @@ namespace DesktopPet
             _trayIcon.ContextMenuStrip = trayMenu;
 
             UpdateMenuEnabledState();
+            UpdateSizeMenuChecks();
         }
     }
 
