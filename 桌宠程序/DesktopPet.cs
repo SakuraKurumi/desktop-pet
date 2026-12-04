@@ -53,8 +53,22 @@ namespace DesktopPet
         public const int SleepFrameIntervalMs = 240;
 
         /// <summary>待机时，两次眨眼之间相隔的时间在这个范围内随机（毫秒）。</summary>
-        public const int BlinkMinIntervalMs = 3000;
-        public const int BlinkMaxIntervalMs = 5000;
+        public const int BlinkMinIntervalMs = 8000;
+        public const int BlinkMaxIntervalMs = 15000;
+
+        /// <summary>自动动作：上一个动作结束后，隔这么久（随机）自动播放一个动作（毫秒）。</summary>
+        public const int AutoActionMinDelayMs = 30000;
+        public const int AutoActionMaxDelayMs = 60000;
+
+        /// <summary>自动睡觉：至少这么久没有操作桌宠，才可能自动睡着（毫秒）。</summary>
+        public const int AutoSleepUserIdleMs = 120000;
+
+        /// <summary>到了自动动作的时间点时，改成睡觉的概率（百分比）；其余情况在四个动作里挑。</summary>
+        public const int AutoSleepChancePercent = 15;
+
+        /// <summary>自动睡着后，隔这么久（随机）自己醒来（毫秒）。</summary>
+        public const int AutoSleepMinDurationMs = 15000;
+        public const int AutoSleepMaxDurationMs = 30000;
 
         /// <summary>启动后分批加载其余动作时，每加载一帧停顿的时间（毫秒），让动画不被卡住。</summary>
         public const int LoadSliceIntervalMs = 20;
@@ -472,35 +486,85 @@ namespace DesktopPet
     /// 动作状态机（纯逻辑，不依赖窗口，可独立测试）。窗口每播完一帧调用一次 Advance。
     ///
     /// 规则：
-    ///  - 待机一直循环；每隔 3~5 秒（随机）眨一次眼。时间到了就在当前待机帧播完时开始
-    ///    （最多晚 160 毫秒）：屏幕上是站立姿势就直接闭眼，否则先回到站立姿势再闭眼。
-    ///    眨眼的最后一帧和待机的站立姿势是同一张图，所以从眨眼切回待机不会跳。
+    ///  - 待机一直循环。上一个眨眼（或任何一个动作）结束 8~15 秒（随机）后眨一次眼。时间到了就在当前
+    ///    待机帧播完时开始（最多晚 160 毫秒）：屏幕上是站立姿势就直接闭眼，否则先回到站立姿势再闭眼。
     ///    眨眼只在待机里出现，不会打断别的动作。
-    ///  - 挥手 / 说话 / 开心跳跃 / 转圈：播一遍，播完回到待机。
-    ///  - 坐着睡觉：一直循环；左键短点击后醒来回到待机，这次点击不挥手。
-    ///  - 左键短点击：待机或眨眼时 → 挥手；挥手过程中 → 从头再挥一次；
-    ///    说话 / 跳跃 / 转圈播放期间 → 不响应，免得把动作拦腰切断。
+    ///  - 自动动作：上一个动作结束后 30~60 秒（随机），从挥手 / 说话 / 开心跳跃 / 转圈里随机挑一个播放，
+    ///    不会连续两次是同一个。播一遍，播完回到待机，并重新开始计时。
+    ///  - 自动睡觉：到了自动动作的时间点时，如果用户至少 2 分钟没有操作桌宠，有 15% 的概率改成坐着睡觉；
+    ///    睡 15~30 秒（随机）后自己醒来回到待机，左键短点击也能立即唤醒。
+    ///  - 用户按住角色（拖动或点击）或菜单开着的时候，不开始任何自动动作（Advance 的 allowAutomatic
+    ///    为 false），也不自动醒来；拖动或菜单操作结束后，自动动作从那一刻重新计时。
+    ///  - 手动选的动作优先：说话 / 跳跃 / 转圈是菜单里选的，播放期间短点击不响应，免得把动作拦腰切断；
+    ///    自动播放的这三个动作期间短点击，则立即改成挥手。
+    ///  - 坐着睡觉（自动或手动）：左键短点击后醒来回到待机，这次点击不挥手。
     /// </summary>
     internal sealed class PetAnimator
     {
+        private const long Never = long.MaxValue / 4;
+
+        /// <summary>自动动作只在这四个里挑。</summary>
+        private static readonly ActionDef[] AutoActionCandidates = { PetActions.Wave, PetActions.Talk, PetActions.Jump, PetActions.Turn };
+
         private readonly IDictionary<string, ActionClip> _clips;
         private readonly Func<double> _random;
         private readonly long _blinkMinMs;
         private readonly long _blinkMaxMs;
+        private readonly long _autoActionMinMs;
+        private readonly long _autoActionMaxMs;
+        private readonly long _autoSleepUserIdleMs;
+        private readonly int _autoSleepChancePercent;
+        private readonly long _autoWakeMinMs;
+        private readonly long _autoWakeMaxMs;
 
         private ActionClip _clip;
         private int _index;
-        private long _nextBlinkAtMs = long.MaxValue;
+        private long _nextBlinkAtMs = Never;
+        private long _nextAutoActionAtMs = Never;
+        private long _lastUserActivityMs;
+        private long _autoWakeAtMs = Never;
+        private bool _autoSleeping;
+
+        /// <summary>当前这个“播一遍”的动作是自动播放的（不是用户选的）。</summary>
+        private bool _autoStartedAction;
+
+        /// <summary>最近一次开始的动作（不管是怎么开始的），自动挑选时不再挑它。</summary>
+        private string _lastActionKey;
 
         /// <summary>显示的帧变化时触发（参数：动作、帧序号）。</summary>
         public event Action<ActionClip, int> FrameChanged;
 
+        /// <summary>自动行为发生时触发，参数是说明文字（"auto\t动作标识" 或 "auto-wake"）。只用于诊断记录。</summary>
+        public event Action<string> AutomaticTransition;
+
+        /// <summary>只有待机和眨眼，没有自动动作。</summary>
         public PetAnimator(IDictionary<string, ActionClip> clips, Func<double> random, long blinkMinMs, long blinkMaxMs)
+            : this(clips, random, blinkMinMs, blinkMaxMs, Never, Never, Never, 0, Never, Never)
+        {
+        }
+
+        /// <param name="autoActionMinMs">自动动作：上一个动作结束后最少隔多久。</param>
+        /// <param name="autoActionMaxMs">自动动作：最多隔多久。</param>
+        /// <param name="autoSleepUserIdleMs">至少多久没操作桌宠才可能自动睡着。</param>
+        /// <param name="autoSleepChancePercent">到了自动动作的时间点时改成睡觉的概率（百分比）。</param>
+        /// <param name="autoWakeMinMs">自动睡着后最少睡多久。</param>
+        /// <param name="autoWakeMaxMs">自动睡着后最多睡多久。</param>
+        public PetAnimator(IDictionary<string, ActionClip> clips, Func<double> random,
+            long blinkMinMs, long blinkMaxMs,
+            long autoActionMinMs, long autoActionMaxMs,
+            long autoSleepUserIdleMs, int autoSleepChancePercent,
+            long autoWakeMinMs, long autoWakeMaxMs)
         {
             _clips = clips;
             _random = random;
             _blinkMinMs = blinkMinMs;
             _blinkMaxMs = blinkMaxMs;
+            _autoActionMinMs = autoActionMinMs;
+            _autoActionMaxMs = autoActionMaxMs;
+            _autoSleepUserIdleMs = autoSleepUserIdleMs;
+            _autoSleepChancePercent = autoSleepChancePercent;
+            _autoWakeMinMs = autoWakeMinMs;
+            _autoWakeMaxMs = autoWakeMaxMs;
         }
 
         public ActionClip CurrentClip { get { return _clip; } }
@@ -508,6 +572,12 @@ namespace DesktopPet
         public PetFrame CurrentFrame { get { return _clip.Frames[_index]; } }
         public int CurrentFrameIntervalMs { get { return _clip.Def.FrameIntervalMs; } }
         public bool IsSleeping { get { return _clip != null && _clip.Def.Behavior == ActionBehavior.SleepLoop; } }
+
+        /// <summary>正在自动睡着（会自己醒来）；菜单里选的睡觉不算。</summary>
+        public bool IsAutoSleeping { get { return _autoSleeping; } }
+
+        /// <summary>当前动作是自动播放的（不是用户选的）。</summary>
+        public bool IsAutoAction { get { return _autoStartedAction || _autoSleeping; } }
 
         public bool IsActionReady(string key)
         {
@@ -520,12 +590,21 @@ namespace DesktopPet
         {
             _clip = RequireClip(PetActions.Idle);
             _index = 0;
+            _lastUserActivityMs = nowMs;
             ScheduleNextBlink(nowMs);
+            ScheduleNextAutoAction(nowMs);
             RaiseFrameChanged();
         }
 
         /// <summary>当前帧播完了一个帧间隔，决定下一帧显示什么。</summary>
         public void Advance(long nowMs)
+        {
+            Advance(nowMs, true);
+        }
+
+        /// <summary>当前帧播完了一个帧间隔，决定下一帧显示什么。
+        /// allowAutomatic 为 false 时（用户正按着角色，或菜单开着）：不开始眨眼和自动动作，也不自动醒来。</summary>
+        public void Advance(long nowMs, bool allowAutomatic)
         {
             ActionDef def = _clip.Def;
 
@@ -538,9 +617,12 @@ namespace DesktopPet
                     return;
                 }
 
-                // 眨眼结束。最后一帧如果就是待机的站立姿势，就直接接着播待机第 1 帧
+                // 眨眼结束。自动动作的时间刚好到了就直接接上（眨眼最后一帧和动作第一帧是同一张站立姿势）；
+                // 否则最后一帧如果就是待机的站立姿势，就直接接着播待机第 1 帧
                 PetFrame shown = CurrentFrame;
                 ActionClip idle = RequireClip(PetActions.Idle);
+                if (allowAutomatic && TryStartAutoAction(nowMs))
+                    return;
                 _clip = idle;
                 _index = ReferenceEquals(shown, idle.Frames[0]) && idle.Frames.Count > 1 ? 1 : 0;
                 ScheduleNextBlink(nowMs);
@@ -550,13 +632,17 @@ namespace DesktopPet
 
             if (def.Behavior == ActionBehavior.Idle)
             {
-                // 眨眼时间到了就眨眼（只会在待机里发生）。当前帧播完时检查，
+                // 先看自动动作，再看眨眼。都只会在待机里发生。当前帧播完时检查，
                 // 所以实际开始时间比预定时间最多晚一个待机帧间隔（160 毫秒）。
+                if (allowAutomatic && TryStartAutoAction(nowMs))
+                    return;
+
                 ActionClip blink;
-                if (nowMs >= _nextBlinkAtMs && _clips.TryGetValue(PetActions.Blink.Key, out blink) && blink.Frames.Count > 0)
+                if (allowAutomatic && nowMs >= _nextBlinkAtMs && _clips.TryGetValue(PetActions.Blink.Key, out blink) && blink.Frames.Count > 0)
                 {
                     PetFrame shown = CurrentFrame;
                     _clip = blink;
+                    _autoStartedAction = false;
                     // 屏幕上已经是站立姿势（和眨眼第 0 帧是同一张图）时，跳过第 0 帧直接开始闭眼；
                     // 否则先显示第 0 帧（站立姿势），再开始闭眼
                     _index = ReferenceEquals(shown, blink.Frames[0]) ? 1 : 0;
@@ -583,9 +669,67 @@ namespace DesktopPet
                 return;
             }
 
-            // 坐着睡觉等其他循环动作：一直循环
+            // 坐着睡觉：自动睡着的睡够了就自己醒来（左键点击随时能叫醒）；菜单里选的一直循环
+            if (_autoSleeping && allowAutomatic && nowMs >= _autoWakeAtMs)
+            {
+                RaiseAutomaticTransition("auto-wake");
+                ReturnToIdle(nowMs);
+                return;
+            }
+
             _index = (_index + 1) % _clip.Frames.Count;
             RaiseFrameChanged();
+        }
+
+        /// <summary>自动动作的时间到了，就在此刻开始一个（调用方保证现在处在待机、或眨眼刚结束）。返回是否开始了。</summary>
+        private bool TryStartAutoAction(long nowMs)
+        {
+            if (nowMs < _nextAutoActionAtMs)
+                return false;
+
+            ActionClip choice;
+            bool sleep = false;
+            ActionClip sleepClip;
+            if (_lastActionKey != PetActions.Sleep.Key
+                && nowMs - _lastUserActivityMs >= _autoSleepUserIdleMs
+                && _clips.TryGetValue(PetActions.Sleep.Key, out sleepClip) && sleepClip.Frames.Count > 0
+                && _random() * 100.0 < _autoSleepChancePercent)
+            {
+                // 用户很久没碰桌宠了：有小概率改成睡一觉
+                choice = sleepClip;
+                sleep = true;
+            }
+            else
+            {
+                List<ActionClip> candidates = new List<ActionClip>();
+                foreach (ActionDef def in AutoActionCandidates)
+                {
+                    ActionClip clip;
+                    if (def.Key != _lastActionKey && _clips.TryGetValue(def.Key, out clip) && clip.Frames.Count > 0)
+                        candidates.Add(clip);
+                }
+                if (candidates.Count == 0)
+                {
+                    // 能播的动作还没加载好：过一会儿再看
+                    ScheduleNextAutoAction(nowMs);
+                    return false;
+                }
+                int pick = (int)Math.Floor(_random() * candidates.Count);
+                if (pick >= candidates.Count)
+                    pick = candidates.Count - 1;
+                choice = candidates[pick];
+            }
+
+            _clip = choice;
+            _index = 0;
+            _autoStartedAction = !sleep;
+            _autoSleeping = sleep;
+            _lastActionKey = choice.Def.Key;
+            if (sleep)
+                _autoWakeAtMs = nowMs + _autoWakeMinMs + (long)Math.Round(_random() * (_autoWakeMaxMs - _autoWakeMinMs));
+            RaiseAutomaticTransition("auto\t" + choice.Def.Key);
+            RaiseFrameChanged();
+            return true;
         }
 
         /// <summary>左键短点击。返回 true 表示状态机对此做出了反应。</summary>
@@ -594,6 +738,7 @@ namespace DesktopPet
             if (_clip == null)
                 return false;
 
+            NoteUserActivity(nowMs);
             ActionBehavior behavior = _clip.Def.Behavior;
             if (behavior == ActionBehavior.SleepLoop)
             {
@@ -602,16 +747,14 @@ namespace DesktopPet
                 return true;
             }
 
-            if (behavior == ActionBehavior.OneShot && _clip.Def != PetActions.Wave)
-                return false;
+            if (behavior == ActionBehavior.OneShot && _clip.Def != PetActions.Wave && !_autoStartedAction)
+                return false;       // 用户自己选的动作，不拦腰切断
 
             ActionClip wave;
             if (!_clips.TryGetValue(PetActions.Wave.Key, out wave) || wave.Frames.Count == 0)
                 return false;
 
-            _clip = wave;
-            _index = 0;
-            RaiseFrameChanged();
+            StartClip(wave);
             return true;
         }
 
@@ -623,18 +766,45 @@ namespace DesktopPet
                 || clip.Def.DisplayName == null || clip.Frames.Count == 0)
                 return false;
 
-            _clip = clip;
-            _index = 0;
-            RaiseFrameChanged();
+            NoteUserActivity(nowMs);
+            StartClip(clip);
             return true;
         }
 
-        /// <summary>回到待机第 0 帧，并重新安排下一次眨眼。</summary>
+        /// <summary>用户碰了桌宠（按住、点击、右键）：接下来一段时间里不会自动睡着。</summary>
+        public void NoteUserActivity(long nowMs)
+        {
+            _lastUserActivityMs = nowMs;
+        }
+
+        /// <summary>用户的一次操作结束了（松开左键、关掉菜单）：自动动作从这一刻重新计时，避免刚操作完就自己动。</summary>
+        public void NoteInteractionEnded(long nowMs)
+        {
+            ScheduleNextAutoAction(nowMs);
+        }
+
+        /// <summary>开始一个动作的第 0 帧。手动开始的动作都不是自动的。</summary>
+        private void StartClip(ActionClip clip)
+        {
+            _clip = clip;
+            _index = 0;
+            _autoStartedAction = false;
+            _autoSleeping = false;      // 菜单里选的睡觉没有自动醒来
+            _autoWakeAtMs = Never;
+            _lastActionKey = clip.Def.Key;
+            RaiseFrameChanged();
+        }
+
+        /// <summary>回到待机第 0 帧，并重新安排下一次眨眼和下一个自动动作。</summary>
         private void ReturnToIdle(long nowMs)
         {
             _clip = RequireClip(PetActions.Idle);
             _index = 0;
+            _autoStartedAction = false;
+            _autoSleeping = false;
+            _autoWakeAtMs = Never;
             ScheduleNextBlink(nowMs);
+            ScheduleNextAutoAction(nowMs);
             RaiseFrameChanged();
         }
 
@@ -642,6 +812,16 @@ namespace DesktopPet
         {
             double span = _blinkMaxMs - _blinkMinMs;
             _nextBlinkAtMs = nowMs + _blinkMinMs + (long)Math.Round(_random() * span);
+        }
+
+        private void ScheduleNextAutoAction(long nowMs)
+        {
+            if (_autoActionMaxMs >= Never)
+            {
+                _nextAutoActionAtMs = long.MaxValue;
+                return;
+            }
+            _nextAutoActionAtMs = nowMs + _autoActionMinMs + (long)Math.Round(_random() * (_autoActionMaxMs - _autoActionMinMs));
         }
 
         private ActionClip RequireClip(ActionDef def)
@@ -657,6 +837,13 @@ namespace DesktopPet
             Action<ActionClip, int> handler = FrameChanged;
             if (handler != null)
                 handler(_clip, _index);
+        }
+
+        private void RaiseAutomaticTransition(string what)
+        {
+            Action<string> handler = AutomaticTransition;
+            if (handler != null)
+                handler(what);
         }
     }
 
@@ -1107,6 +1294,9 @@ namespace DesktopPet
         private Thickness _contentMargin;
         private Rect _dragBounds;
 
+        /// <summary>此刻打开着的菜单数量（右键菜单、托盘菜单）。菜单开着的时候不开始自动动作。</summary>
+        private int _openMenus;
+
         private WinForms.NotifyIcon _trayIcon;
         private IntPtr _trayIconHandle = IntPtr.Zero;
 
@@ -1150,8 +1340,13 @@ namespace DesktopPet
             LoadClipNow(PetActions.Idle);
             LoadClipNow(PetActions.Blink);
 
-            _animator = new PetAnimator(_clips, _random.NextDouble, PetSettings.BlinkMinIntervalMs, PetSettings.BlinkMaxIntervalMs);
+            _animator = new PetAnimator(_clips, _random.NextDouble,
+                PetSettings.BlinkMinIntervalMs, PetSettings.BlinkMaxIntervalMs,
+                PetSettings.AutoActionMinDelayMs, PetSettings.AutoActionMaxDelayMs,
+                PetSettings.AutoSleepUserIdleMs, PetSettings.AutoSleepChancePercent,
+                PetSettings.AutoSleepMinDurationMs, PetSettings.AutoSleepMaxDurationMs);
             _animator.FrameChanged += OnAnimatorFrameChanged;
+            _animator.AutomaticTransition += PetTrace.Log;
 
             ComputeContentMargin();
             _contextMenu = BuildContextMenu();
@@ -1316,10 +1511,12 @@ namespace DesktopPet
             _frameClock.Schedule(remaining);
         }
 
-        /// <summary>帧时钟到点：当前帧播完了一个帧间隔，决定下一帧显示什么。</summary>
+        /// <summary>帧时钟到点：当前帧播完了一个帧间隔，决定下一帧显示什么。
+        /// 用户正按着角色（准备拖动或点击）、或者菜单开着的时候，不开始眨眼和自动动作，动画不会突然切换。</summary>
         private void OnFrameClockTick()
         {
-            DriveFrame(() => { _animator.Advance(PetClock.NowMs); return true; });
+            bool allowAutomatic = !_tracker.IsPressed && _openMenus == 0;
+            DriveFrame(() => { _animator.Advance(PetClock.NowMs, allowAutomatic); return true; });
         }
 
         // ---------------- 鼠标消息：拖动 / 短点击 / 右键菜单 ----------------
@@ -1342,6 +1539,7 @@ namespace DesktopPet
                             handled = true;
                             _dragBounds = GetDragBoundsInDip();
                             _tracker.Press(ClientToScreenDip(x, y), new Point(Left, Top), PetClock.NowMs);
+                            _animator.NoteUserActivity(PetClock.NowMs);
                             SetCapture(hwnd);
                         }
                         break;
@@ -1382,6 +1580,8 @@ namespace DesktopPet
                         EndPointerVisuals();
                         ReleaseCapture();
 
+                        // 这一次操作结束了：自动动作从现在重新计时，不会刚松手角色就自己动起来
+                        _animator.NoteInteractionEnded(PetClock.NowMs);
                         if (wasDragging)
                         {
                             // 拖动结束：保证角色完整留在某一块屏幕的工作区内，绝不丢失
@@ -1406,6 +1606,7 @@ namespace DesktopPet
                         if (IsOnCharacter(x, y))
                         {
                             handled = true;
+                            _animator.NoteUserActivity(PetClock.NowMs);
                             OpenContextMenu(x, y);
                         }
                         break;
@@ -1413,15 +1614,15 @@ namespace DesktopPet
 
                 case WM_CANCELMODE:
                 case WM_CAPTURECHANGED:
-                {
-                    // 鼠标捕获被系统或别的窗口拿走：取消本次按压，不触发点击
-                    if (_tracker.IsPressed)
                     {
-                        CancelPress();
-                        EnsureInsideNearestWorkArea();
+                        // 鼠标捕获被系统或别的窗口拿走：取消本次按压，不触发点击
+                        if (_tracker.IsPressed)
+                        {
+                            CancelPress();
+                            EnsureInsideNearestWorkArea();
+                        }
+                        break;
                     }
-                    break;
-                }
 
                 case WM_DISPLAYCHANGE:
                     {
@@ -1478,6 +1679,7 @@ namespace DesktopPet
         {
             _tracker.Cancel();
             EndPointerVisuals();
+            _animator.NoteInteractionEnded(PetClock.NowMs);
         }
 
         private void EndPointerVisuals()
@@ -1600,6 +1802,8 @@ namespace DesktopPet
         private ContextMenu BuildContextMenu()
         {
             var menu = new ContextMenu();
+            menu.Opened += (s, e) => { _openMenus++; };
+            menu.Closed += (s, e) => { MenuClosed(); };
 
             foreach (ActionDef def in PetActions.All)
             {
@@ -1630,6 +1834,14 @@ namespace DesktopPet
         {
             bool played = DriveFrame(() => _animator.PlayAction(def.Key, PetClock.NowMs));
             PetTrace.Log(played ? "action\t" + def.Key : "action-unavailable\t" + def.Key);
+        }
+
+        /// <summary>菜单关掉了：自动动作从这一刻重新计时，不会菜单一关角色就自己动起来。</summary>
+        private void MenuClosed()
+        {
+            if (_openMenus > 0)
+                _openMenus--;
+            _animator.NoteInteractionEnded(PetClock.NowMs);
         }
 
         /// <summary>动作还没加载完时，菜单里对应的项是灰的。</summary>
@@ -1667,6 +1879,8 @@ namespace DesktopPet
             };
 
             var trayMenu = new WinForms.ContextMenuStrip();
+            trayMenu.Opened += (s, e) => { _openMenus++; };
+            trayMenu.Closed += (s, e) => { MenuClosed(); };
             foreach (ActionDef def in PetActions.All)
             {
                 if (def.DisplayName == null)
