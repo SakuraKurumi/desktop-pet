@@ -2048,11 +2048,74 @@ namespace DesktopPet
             UpdateMenuEnabledState();
             double sx, sy;
             GetDpiScale(out sx, out sy);
+
+            // 菜单没打开时没有尺寸，先量一下它有多高
+            _contextMenu.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            _contextMenu.Arrange(new Rect(_contextMenu.DesiredSize));
+            double menuHeight = _contextMenu.DesiredSize.Height;
+
+            Rect character = CharacterRect();
+            Rect workArea;
+            bool haveArea = TryGetNearestWorkArea(out workArea);
             _contextMenu.PlacementTarget = this;
-            _contextMenu.Placement = PlacementMode.Relative;
-            _contextMenu.HorizontalOffset = clientPxX / sx;
-            _contextMenu.VerticalOffset = clientPxY / sy;
+            _contextMenu.PlacementRectangle = character;
+            _contextMenu.HorizontalOffset = 0;
+
+            // 以前是以鼠标点到的位置为左上角，正好盖住角色。现在以角色的可见部分为准：
+            // 下方放得下就弹在下方；否则弹在上方，并多抬高一点，让「大小」子菜单也不盖住角色的头；
+            // 两处都放不下才退回到鼠标点的位置。
+            bool roomBelow = haveArea && Top + character.Bottom + MenuGap + menuHeight <= workArea.Bottom - 2;
+            bool roomAbove = haveArea && Top + character.Top - SubmenuOverhang(menuHeight) - menuHeight >= workArea.Top + 2;
+            if (roomBelow)
+            {
+                _contextMenu.Placement = PlacementMode.Bottom;
+                _contextMenu.VerticalOffset = MenuGap;
+            }
+            else if (roomAbove)
+            {
+                _contextMenu.Placement = PlacementMode.Top;
+                _contextMenu.VerticalOffset = -SubmenuOverhang(menuHeight);
+            }
+            else
+            {
+                _contextMenu.Placement = PlacementMode.Relative;
+                _contextMenu.PlacementRectangle = Rect.Empty;
+                _contextMenu.HorizontalOffset = clientPxX / sx;
+                _contextMenu.VerticalOffset = clientPxY / sy;
+            }
             _contextMenu.IsOpen = true;
+        }
+
+        /// <summary>右键菜单和角色之间留的空隙（DIP）。</summary>
+        private const double MenuGap = 4.0;
+
+        /// <summary>角色的可见部分在窗口里的位置（DIP，相对窗口左上角）。窗口的四周围是透明的，所以要把边距去掉。</summary>
+        private Rect CharacterRect()
+        {
+            double width = Math.Max(0, ActualWidth - _contentMargin.Left - _contentMargin.Right);
+            double height = Math.Max(0, ActualHeight - _contentMargin.Top - _contentMargin.Bottom);
+            return new Rect(_contentMargin.Left, _contentMargin.Top, width, height);
+        }
+
+        /// <summary>子菜单（「大小」）在主菜单旁边弹出，下沿可能比主菜单还低。算出最多低出多少（另加空隙）：
+        /// 菜单放到角色上方时要抬高这么多，子菜单才不会盖住角色的头。子菜单这时还没打开过，高度按它的项数估算。</summary>
+        private double SubmenuOverhang(double menuHeight)
+        {
+            double overhang = 0;
+            foreach (object entry in _contextMenu.Items)
+            {
+                var item = entry as MenuItem;
+                if (item == null || item.Items.Count == 0 || item.ActualHeight <= 0)
+                    continue;
+
+                // 这一项在菜单里的真实位置（含菜单边框），量过以后才有
+                double itemTop;
+                try { itemTop = item.TransformToAncestor(_contextMenu).Transform(new Point(0, 0)).Y; }
+                catch (InvalidOperationException) { continue; }
+
+                overhang = Math.Max(overhang, itemTop + item.Items.Count * item.ActualHeight - menuHeight);
+            }
+            return Math.Max(0, overhang) + MenuGap;
         }
 
         // ---------------- 位置约束 ----------------
@@ -2462,22 +2525,37 @@ namespace DesktopPet
     {
         private const string SingleInstanceMutexName = "Local\\DesktopPet_V1_SingleInstance_Mutex";
 
+        /// <summary>“请关闭”的信号。桌面上有快捷方式时，双击 = 打开，开着的时候再双击 = 关闭：
+        /// 后启动的那个进程发现已经有桌宠在运行，就发这个信号然后自己退出，由已经在运行的那个关闭窗口。</summary>
+        private const string ToggleEventName = "Local\\DesktopPet_V1_Toggle_Event";
+
+        /// <summary>刚启动这么久以内收到的“请关闭”不执行：手抖连点了几下时，刚打开的桌宠不会被马上关掉。</summary>
+        private const long ToggleGraceMs = 2000;
+
         [STAThread]
         public static void Main()
         {
             // 逐像素透明的小窗口用软件渲染更稳：不依赖显卡驱动，远程桌面/老显卡上不会出现黑底，
             // 实测内存也比 GPU 渲染少约 90MB。
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+            Stopwatch age = Stopwatch.StartNew();
 
             bool createdNew;
             using (var mutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
                 if (!createdNew)
                 {
-                    MessageBox.Show(
-                        "桌宠已经在运行啦。\n可以在桌面上找到角色，或右键点击任务栏右下角的托盘图标进行操作。",
-                        "桌面宠物", MessageBoxButton.OK, MessageBoxImage.Information);
+                    AskRunningInstanceToExit();
                     return;
+                }
+
+                // 信号句柄从现在起一直拿到进程结束：后启动的进程随时找得到它，发来的信号不会丢。
+                bool signalIsNew;
+                var signal = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleEventName, out signalIsNew);
+                if (!signalIsNew)
+                {
+                    // 信号已经存在：不带它原来的状态，刚启动的桌宠不该被上一个留下的信号关掉。
+                    signal.Reset();
                 }
 
                 bool usePackage;
@@ -2498,13 +2576,80 @@ namespace DesktopPet
                 try
                 {
                     var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-                    app.Run(new PetWindow(assetsRoot, usePackage));
+                    var window = new PetWindow(assetsRoot, usePackage);
+                    using (new ToggleListener(signal, window, age))
+                    {
+                        app.Run(window);
+                    }
                 }
                 catch (Exception ex)
                 {
                     MessageBox.Show("启动桌宠失败：\n" + ex.Message, "桌面宠物错误",
                         MessageBoxButton.OK, MessageBoxImage.Error);
                 }
+            }
+        }
+
+        /// <summary>已经有桌宠在运行时由后启动的进程调用：发“请关闭”的信号，然后它自己就退出了。</summary>
+        private static void AskRunningInstanceToExit()
+        {
+            try
+            {
+                EventWaitHandle signal;
+                if (EventWaitHandle.TryOpenExisting(ToggleEventName, out signal))
+                {
+                    using (signal)
+                    {
+                        signal.Set();
+                    }
+                    return;
+                }
+
+                // 已经在运行的那个还没建好信号（它刚启动的那一瞬间）。建一个发过信号的：
+                // 这里的句柄一关它就消失，不会留给以后启动的桌宠。
+                using (signal = new EventWaitHandle(true, EventResetMode.AutoReset, ToggleEventName))
+                {
+                }
+            }
+            catch (Exception ex)
+            {
+                PetTrace.Log("toggle\tfailed: " + ex.GetType().Name);
+            }
+        }
+
+        /// <summary>监听“请关闭”的信号，收到以后在界面线程上关闭窗口（和右键菜单的「退出桌宠」走同一条路）。
+        /// 信号句柄归 Main 所有，这里只负责监听。</summary>
+        private sealed class ToggleListener : IDisposable
+        {
+            private readonly RegisteredWaitHandle _registration;
+            private readonly Window _window;
+            private readonly Stopwatch _age;
+
+            public ToggleListener(EventWaitHandle signal, Window window, Stopwatch age)
+            {
+                _window = window;
+                _age = age;
+                _registration = ThreadPool.RegisterWaitForSingleObject(
+                    signal, delegate { OnSignalled(); }, null, Timeout.Infinite, false);
+            }
+
+            private void OnSignalled()
+            {
+                _window.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_age.ElapsedMilliseconds < ToggleGraceMs)
+                    {
+                        PetTrace.Log("toggle\tignored: just started");
+                        return;
+                    }
+                    PetTrace.Log("toggle\tclose");
+                    _window.Close();
+                }));
+            }
+
+            public void Dispose()
+            {
+                _registration.Unregister(null);
             }
         }
     }
